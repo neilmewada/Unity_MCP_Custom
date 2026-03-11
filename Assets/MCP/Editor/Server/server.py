@@ -252,6 +252,29 @@ class SetComponentPropertyArgs(BaseModel):
     undoLabel: str = "MCP Set Property"
 
 
+class SetObjectReferenceArgs(BaseModel):
+    instanceId: int = Field(..., description="InstanceId of the GameObject that owns the component.")
+    typeName: str = Field(..., min_length=1, description="Component type name (e.g. 'EnemyAI', 'Camera').")
+    field: str = Field(..., min_length=1, description=(
+        "Name of the field or property to assign (case-insensitive). "
+        "Use unity_get_component_summary to discover available reference fields."
+    ))
+    targetInstanceId: Optional[int] = Field(None, description=(
+        "InstanceId of the scene object to assign. Preferred method — use this when "
+        "Claude already knows the target's instanceId from a previous tool call."
+    ))
+    targetAssetPath: Optional[str] = Field(None, description=(
+        "Project-relative asset path for assigning assets not in the scene "
+        "(e.g. 'Assets/Audio/Gunshot.wav', 'Assets/Materials/Wood.mat'). "
+        "Use this for AudioClips, Materials, Textures, Prefabs, etc."
+    ))
+    targetName: Optional[str] = Field(None, description=(
+        "Find target by GameObject name in the active scene (first match). "
+        "Use only as a fallback when instanceId is not available."
+    ))
+    undoLabel: str = "MCP Set Object Reference"
+
+
 class GetComponentSummaryArgs(BaseModel):
     instanceId: int
     typeName: str = Field(..., min_length=1, description=(
@@ -375,6 +398,35 @@ def unity_get_components(args: GetComponentsArgs) -> Dict[str, Any]:
     component, plus enabled state for Behaviours, Renderers, and Colliders.
     """
     return unity.get("/get_components", params=args.model_dump(exclude_none=True))
+
+@mcp.tool()
+def unity_set_object_reference(args: SetObjectReferenceArgs) -> Dict[str, Any]:
+    """
+    Assign a UnityEngine.Object reference to a serialized field on a component.
+    Use this for fields that hold GameObjects, Components, or Assets — anything
+    that unity_set_component_property cannot handle.
+
+    Auto-coercion: you don't need to pass the exact type. If the field expects a
+    Camera but you pass the Camera's parent GameObject instanceId, the server will
+    automatically call GetComponent<Camera>() for you. Similarly, if the field
+    expects a GameObject but you pass a Component's instanceId, the server uses
+    .gameObject automatically.
+
+    To CLEAR a reference (set to null): omit targetInstanceId, targetAssetPath,
+    and targetName entirely.
+
+    Common examples:
+    - Wire player to enemy AI:   field="playerTransform", targetInstanceId=<player id>
+    - Assign audio clip:         field="shootSound", targetAssetPath="Assets/Audio/Gun.wav"
+    - Assign material:           field="material", targetAssetPath="Assets/Materials/Metal.mat"
+    - Set camera reference:      field="mainCamera", targetInstanceId=<camera GO id>
+    - Clear a reference:         field="target"  (no target fields)
+
+    Typical workflow:
+    1. unity_get_component_summary(instanceId, typeName) → find reference field names
+    2. unity_set_object_reference(...)                   → assign the reference
+    """
+    return unity.post("/set_object_reference", json_body=args.model_dump(exclude_none=True))
 
 @mcp.tool()
 def unity_get_component_summary(args: GetComponentSummaryArgs) -> Dict[str, Any]:

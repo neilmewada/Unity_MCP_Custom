@@ -1276,6 +1276,160 @@ public class UnityMcpBridgeServer
 
                 return;
             }
+
+            if (ctx.Request.HttpMethod == "POST" && path == "set_object_reference")
+            {
+                var body = ReadBody(ctx);
+
+                var instanceId = ExtractInt(body, "instanceId");
+                if (!instanceId.HasValue)
+                {
+                    Reply(ctx, 400, "{\"error\":\"missing instanceId\"}");
+                    return;
+                }
+
+                var typeName = ExtractString(body, "typeName");
+                if (string.IsNullOrWhiteSpace(typeName))
+                {
+                    Reply(ctx, 400, "{\"error\":\"missing typeName\"}");
+                    return;
+                }
+
+                var fieldName = ExtractString(body, "field");
+                if (string.IsNullOrWhiteSpace(fieldName))
+                {
+                    Reply(ctx, 400, "{\"error\":\"missing field\"}");
+                    return;
+                }
+
+                // Resolve the target — exactly one of these should be provided.
+                // Omitting all three means intentional null assignment.
+                int?   targetInstanceId = ExtractInt(body, "targetInstanceId");
+                string targetAssetPath  = ExtractString(body, "targetAssetPath");
+                string targetName       = ExtractString(body, "targetName");
+
+                var undoLabel = ExtractString(body, "undoLabel");
+                if (string.IsNullOrWhiteSpace(undoLabel)) undoLabel = "MCP Set Object Reference";
+
+                EnqueueUnityAction(ctx, () =>
+                {
+                    // --- Resolve the component that owns the field ---
+                    var obj = EditorUtility.InstanceIDToObject(instanceId.Value);
+                    GameObject go = obj as GameObject;
+                    if (go == null && obj is Component objComp) go = objComp.gameObject;
+                    if (go == null)
+                    {
+                        Reply(ctx, 404, "{\"error\":\"GameObject not found\"}");
+                        return;
+                    }
+
+                    Component owner = null;
+                    foreach (var comp in go.GetComponents<Component>())
+                    {
+                        if (comp == null) continue;
+                        var ct = comp.GetType();
+                        if (string.Equals(ct.FullName, typeName, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(ct.Name,     typeName, StringComparison.OrdinalIgnoreCase))
+                        { owner = comp; break; }
+                    }
+                    if (owner == null)
+                    {
+                        Reply(ctx, 404, $"{{\"error\":\"component '{Escape(typeName)}' not found on GameObject\"}}");
+                        return;
+                    }
+
+                    // --- Reflect: find matching field or property ---
+                    var flags    = BindingFlags.Public | BindingFlags.Instance;
+                    var compType = owner.GetType();
+                    PropertyInfo prop  = null;
+                    FieldInfo    field = null;
+
+                    foreach (var p in compType.GetProperties(flags))
+                    {
+                        if (p.CanWrite && string.Equals(p.Name, fieldName, StringComparison.OrdinalIgnoreCase) &&
+                            typeof(UnityEngine.Object).IsAssignableFrom(p.PropertyType))
+                        { prop = p; break; }
+                    }
+                    if (prop == null)
+                    {
+                        foreach (var f in compType.GetFields(flags))
+                        {
+                            if (string.Equals(f.Name, fieldName, StringComparison.OrdinalIgnoreCase) &&
+                                typeof(UnityEngine.Object).IsAssignableFrom(f.FieldType))
+                            { field = f; break; }
+                        }
+                    }
+                    if (prop == null && field == null)
+                    {
+                        Reply(ctx, 400, $"{{\"error\":\"no writable UnityEngine.Object field or property '{Escape(fieldName)}' found on {Escape(compType.Name)}\"}}");
+                        return;
+                    }
+
+                    var fieldType = prop != null ? prop.PropertyType : field.FieldType;
+
+                    // --- Resolve the target object ---
+                    UnityEngine.Object target = null;
+
+                    if (targetInstanceId.HasValue)
+                    {
+                        target = EditorUtility.InstanceIDToObject(targetInstanceId.Value);
+                        if (target == null)
+                        {
+                            Reply(ctx, 404, $"{{\"error\":\"targetInstanceId {targetInstanceId.Value} not found\"}}");
+                            return;
+                        }
+                    }
+                    else if (!string.IsNullOrWhiteSpace(targetAssetPath))
+                    {
+                        target = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(targetAssetPath);
+                        if (target == null)
+                        {
+                            Reply(ctx, 404, $"{{\"error\":\"asset not found at path '{Escape(targetAssetPath)}'\"}}");
+                            return;
+                        }
+                    }
+                    else if (!string.IsNullOrWhiteSpace(targetName))
+                    {
+                        var found = GameObject.Find(targetName);
+                        if (found == null)
+                        {
+                            Reply(ctx, 404, $"{{\"error\":\"no active GameObject named '{Escape(targetName)}' found in scene\"}}");
+                            return;
+                        }
+                        target = found;
+                    }
+                    // else: target stays null → intentional null/clear assignment
+
+                    // --- Auto-coerce target type to match field type ---
+                    if (target != null && !fieldType.IsAssignableFrom(target.GetType()))
+                    {
+                        var coerced = CoerceToFieldType(target, fieldType);
+                        if (coerced == null)
+                        {
+                            Reply(ctx, 400,
+                                $"{{\"error\":\"type mismatch: field '{Escape(fieldName)}' expects '{Escape(fieldType.Name)}' "
+                                + $"but target is '{Escape(target.GetType().Name)}' with no compatible coercion\"}}");
+                            return;
+                        }
+                        target = coerced;
+                    }
+
+                    // --- Apply with Undo ---
+                    Undo.RecordObject(owner, undoLabel);
+                    if (prop  != null) prop.SetValue(owner, target);
+                    else               field.SetValue(owner, target);
+                    EditorUtility.SetDirty(owner);
+
+                    var assignedName = target != null ? target.name : "null";
+                    var resolvedName = prop?.Name ?? field.Name;
+                    Reply(ctx, 200,
+                        $"{{\"ok\":true,"
+                        + $"\"field\":\"{Escape(resolvedName)}\","
+                        + $"\"assignedTo\":\"{Escape(assignedName)}\"}}");
+                });
+
+                return;
+            }
         }
         catch (Exception e)
         {
@@ -1389,6 +1543,28 @@ public class UnityMcpBridgeServer
             else if (json[j] == '}') { depth--; if (depth == 0) return json.Substring(i, j - i + 1); }
         }
         return null;
+    }
+
+    // Coerces a UnityEngine.Object to match the field's expected type.
+    // Handles the common cases where Claude passes a GameObject but the field wants a Component, and vice-versa.
+    static UnityEngine.Object CoerceToFieldType(UnityEngine.Object source, Type fieldType)
+    {
+        if (source == null) return null;
+        if (fieldType.IsAssignableFrom(source.GetType())) return source; // already compatible
+
+        // GameObject → Component  (most common: field=Camera, target=the camera's GO)
+        if (source is GameObject goSrc && typeof(Component).IsAssignableFrom(fieldType))
+            return goSrc.GetComponent(fieldType);
+
+        // Component → GameObject  (field=GameObject, target=some component on that GO)
+        if (source is Component compSrc && fieldType == typeof(GameObject))
+            return compSrc.gameObject;
+
+        // Component → different Component on the same GO  (e.g. field=Rigidbody, target=Transform)
+        if (source is Component compSrc2 && typeof(Component).IsAssignableFrom(fieldType))
+            return compSrc2.gameObject.GetComponent(fieldType);
+
+        return null; // no coercion possible
     }
 
     // Serializes a value to a JSON fragment. Returns null for unsupported types (caller skips them).
