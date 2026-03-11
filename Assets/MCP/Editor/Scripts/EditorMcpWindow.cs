@@ -7,6 +7,42 @@ using System.Threading;
 using UnityEditor;
 using UnityEngine;
 
+// Automatically restarts the MCP bridge server after every domain reload
+// (i.e. when Unity recompiles scripts), as long as the user didn't manually stop it.
+[InitializeOnLoad]
+static class McpAutoRestart
+{
+    const string kSessionKey = "McpServer.ShouldAutoRestart";
+
+    static McpAutoRestart()
+    {
+        if (!SessionState.GetBool(kSessionKey, false)) return;
+
+        // delayCall defers to the next editor frame — static ctors run too early
+        // in the reload sequence for HttpListener to bind reliably.
+        EditorApplication.delayCall += () =>
+        {
+            var server = UnityMcpBridgeServer.GetOrCreate();
+            if (server.IsRunning) return;
+            try
+            {
+                server.Start(EditorMcpWindow.kPort);
+                server.Log("[AutoRestart] Server restarted after domain reload.");
+            }
+            catch (Exception e)
+            {
+                server.Log($"[AutoRestart] Failed to restart: {e.Message}");
+            }
+        };
+    }
+
+    // Called when the user explicitly starts the server — persists the intent.
+    internal static void OnUserStarted()  => SessionState.SetBool(kSessionKey, true);
+
+    // Called when the user explicitly stops the server — suppresses auto-restart.
+    internal static void OnUserStopped() => SessionState.SetBool(kSessionKey, false);
+}
+
 public class EditorMcpWindow : EditorWindow
 {
     public const int kPort = 8080;
@@ -78,7 +114,10 @@ public class EditorMcpWindow : EditorWindow
             else
             {
                 if (GUILayout.Button("Stop Server", GUILayout.Height(28)))
+                {
                     _server.Stop();
+                    McpAutoRestart.OnUserStopped();
+                }
             }
 
             if (GUILayout.Button("Copy URL"))
@@ -97,6 +136,7 @@ public class EditorMcpWindow : EditorWindow
         try
         {
             _server.Start(kPort);
+            McpAutoRestart.OnUserStarted();
             _server.Log($"Started server at {url}");
         }
         catch (Exception e)

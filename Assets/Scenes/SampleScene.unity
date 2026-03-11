@@ -750,6 +750,7 @@ GameObject:
   - component: {fileID: 1793419334}
   - component: {fileID: 1793419333}
   - component: {fileID: 1793419332}
+  - component: {fileID: 1793419335}
   m_Layer: 0
   m_Name: Root_Test
   m_TagString: Untagged
@@ -823,6 +824,19 @@ Transform:
   - {fileID: 940050785}
   m_Father: {fileID: 0}
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!114 &1793419335
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1793419331}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 8d65e5bf9ad366c4fbecd8bf7f82e6e6, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::DemoScript
+  gameObjectRef: {fileID: 0}
 --- !u!1660057539 &9223372036854775807
 SceneRoots:
   m_ObjectHideFlags: 0

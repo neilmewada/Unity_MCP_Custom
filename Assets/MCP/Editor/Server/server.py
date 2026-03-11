@@ -69,7 +69,7 @@ class UnityClient:
                 r = c.get(url, params=params, headers=self._headers())
             return self._handle_response(r)
         except httpx.ConnectError as e:
-            return err("UNITY_UNREACHABLE", f"Cannot connect to Unity bridge at {self.base_url}.", {"exception": str(e)})
+            return err("UNITY_UNREACHABLE", f"Cannot connect to Unity bridge at {self.base_url}. Make sure the MCP server is running in the Unity Editor (open the MCP Bridge EditorWindow and click Start Server), then try again.", {"exception": str(e)})
         except httpx.TimeoutException as e:
             return err("UNITY_TIMEOUT", "Unity bridge request timed out.", {"exception": str(e)})
         except Exception as e:
@@ -82,7 +82,7 @@ class UnityClient:
                 r = c.post(url, json=json_body, headers=self._headers())
             return self._handle_response(r)
         except httpx.ConnectError as e:
-            return err("UNITY_UNREACHABLE", f"Cannot connect to Unity bridge at {self.base_url}.", {"exception": str(e)})
+            return err("UNITY_UNREACHABLE", f"Cannot connect to Unity bridge at {self.base_url}. Make sure the MCP server is running in the Unity Editor (open the MCP Bridge EditorWindow and click Start Server), then try again.", {"exception": str(e)})
         except httpx.TimeoutException as e:
             return err("UNITY_TIMEOUT", "Unity bridge request timed out.", {"exception": str(e)})
         except Exception as e:

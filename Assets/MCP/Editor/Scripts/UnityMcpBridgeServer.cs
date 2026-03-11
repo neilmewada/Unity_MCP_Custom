@@ -9,7 +9,6 @@ using System.Threading;
 using UnityEditor;
 using UnityEngine;
 
-
 public class UnityMcpBridgeServer
 {
     static UnityMcpBridgeServer _instance;
@@ -96,7 +95,7 @@ public class UnityMcpBridgeServer
 
     public void Log(string message)
     {
-        Debug.Log($"[{DateTime.Now:HH:mm:ss}] {message}");
+        Debug.Log($"[{DateTime.Now:HH:mm:ss}] [MCPServer] {message}");
         _logs.Enqueue($"[{DateTime.Now:HH:mm:ss}] {message}");
         while (_logs.Count > 1000) _logs.TryDequeue(out _);
     }
