@@ -175,10 +175,10 @@ class ListGameObjectsArgs(BaseModel):
 
 
 class HierarchyTreeArgs(BaseModel):
-    scene: Literal["active", "all_loaded"] = "active"
+    rootInstanceId: Optional[int] = None
     includeInactive: bool = True
     maxDepth: int = Field(64, ge=1, le=256)
-    includeComponentsSummary: bool = False
+    includeComponents: bool = False
 
 
 class GetComponentsArgs(BaseModel):
@@ -231,6 +231,25 @@ class SetTransformArgs(BaseModel):
     scale: Optional[Vec3] = None
     space: Literal["world", "local"] = "world"
     undoLabel: str = "MCP Set Transform"
+
+
+class SetComponentPropertyArgs(BaseModel):
+    instanceId: int
+    typeName: str = Field(..., min_length=1, description=(
+        "Component type name, short (e.g. 'Light') or full (e.g. 'UnityEngine.Light'). "
+        "Use unity_get_components to find the exact name."
+    ))
+    property: str = Field(..., min_length=1, description=(
+        "Property or field name on the component (case-insensitive). "
+        "Examples: 'intensity', 'color', 'range', 'fieldOfView', 'mass', 'enabled'."
+    ))
+    value: Any = Field(..., description=(
+        "Value to set. Scalar types: number, bool, string. "
+        "Color: {r, g, b, a} with 0-1 range. "
+        "Vector2/3/4: {x, y, z, w}. "
+        "Enum: string name (e.g. 'Point') or integer index."
+    ))
+    undoLabel: str = "MCP Set Property"
 
 @mcp.tool()
 def unity_list_gameobjects(args: ListGameObjectsArgs) -> Dict[str, Any]:
@@ -290,6 +309,39 @@ def unity_set_transform(args: SetTransformArgs) -> Dict[str, Any]:
     Set transform position/rotation/scale. Only provided fields are applied.
     """
     return unity.post("/set_transform", json_body=args.model_dump(exclude_none=True))
+
+@mcp.tool()
+def unity_set_component_property(args: SetComponentPropertyArgs) -> Dict[str, Any]:
+    """
+    Set any property or public field on a component using reflection.
+
+    Supported value types:
+    - float / int / bool / string
+    - Color  →  {"r": 1.0, "g": 0.5, "b": 0.0, "a": 1.0}   (0-1 range)
+    - Vector2 / Vector3 / Vector4  →  {"x": 0, "y": 1, "z": 0}
+    - Quaternion  →  {"x": 0, "y": 0, "z": 0, "w": 1}
+    - Enum  →  string name ("Point", "Spot") or integer index
+
+    Common examples:
+    - Light intensity:   typeName="Light",  property="intensity", value=2.5
+    - Light color:       typeName="Light",  property="color",     value={"r":1,"g":0.3,"b":0,"a":1}
+    - Light type:        typeName="Light",  property="type",      value="Spot"
+    - Camera FOV:        typeName="Camera", property="fieldOfView", value=75
+    - Rigidbody mass:    typeName="Rigidbody", property="mass",   value=5.0
+    - AudioSource vol:   typeName="AudioSource", property="volume", value=0.8
+    - Any MonoBehaviour public field: typeName="MyScript", property="speed", value=10
+    """
+    return unity.post("/set_component_property", json_body=args.model_dump())
+
+@mcp.tool()
+def unity_hierarchy_tree(args: HierarchyTreeArgs) -> Dict[str, Any]:
+    """
+    Get the scene hierarchy as a nested tree.
+    - No rootInstanceId: returns the full active scene tree.
+    - With rootInstanceId: returns only the subtree rooted at that GameObject.
+    - includeComponents=true adds a list of component type names to each node.
+    """
+    return unity.get("/hierarchy_tree", params=args.model_dump(exclude_none=True))
 
 @mcp.tool()
 def unity_duplicate(args: DuplicateArgs) -> Dict[str, Any]:

@@ -2,6 +2,7 @@
 using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using UnityEditor;
@@ -877,6 +878,222 @@ public class UnityMcpBridgeServer
 
                 return;
             }
+
+            if (ctx.Request.HttpMethod == "GET" && path == "hierarchy_tree")
+            {
+                var qs = ctx.Request.QueryString;
+
+                int? rootInstanceId = null;
+                if (int.TryParse(qs["rootInstanceId"], out var rootIdVal)) rootInstanceId = rootIdVal;
+
+                bool includeInactive = true;
+                if (bool.TryParse(qs["includeInactive"], out var iaVal)) includeInactive = iaVal;
+
+                int maxDepth = 64;
+                if (int.TryParse(qs["maxDepth"], out var mdVal)) maxDepth = Mathf.Clamp(mdVal, 1, 256);
+
+                bool includeComponents = false;
+                if (bool.TryParse(qs["includeComponents"], out var icVal)) includeComponents = icVal;
+
+                EnqueueUnityAction(ctx, () =>
+                {
+                    var scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+                    var sb = new StringBuilder();
+
+                    void BuildNode(Transform tr, int depth)
+                    {
+                        var go = tr.gameObject;
+                        sb.Append("{");
+                        sb.Append($"\"instanceId\":{go.GetInstanceID()},");
+                        sb.Append($"\"name\":\"{Escape(go.name)}\",");
+                        sb.Append($"\"activeSelf\":{(go.activeSelf ? "true" : "false")},");
+                        sb.Append($"\"activeInHierarchy\":{(go.activeInHierarchy ? "true" : "false")}");
+
+                        if (includeComponents)
+                        {
+                            var comps = go.GetComponents<Component>();
+                            sb.Append(",\"components\":[");
+                            int ci = 0;
+                            foreach (var comp in comps)
+                            {
+                                if (comp == null) continue;
+                                if (ci > 0) sb.Append(",");
+                                sb.Append($"\"{Escape(comp.GetType().Name)}\"");
+                                ci++;
+                            }
+                            sb.Append("]");
+                        }
+
+                        sb.Append(",\"children\":[");
+                        if (depth < maxDepth)
+                        {
+                            int childCount = 0;
+                            for (int i = 0; i < tr.childCount; i++)
+                            {
+                                var child = tr.GetChild(i);
+                                if (!includeInactive && !child.gameObject.activeSelf) continue;
+                                if (childCount > 0) sb.Append(",");
+                                BuildNode(child, depth + 1);
+                                childCount++;
+                            }
+                        }
+                        sb.Append("]}");
+                    }
+
+                    if (rootInstanceId.HasValue)
+                    {
+                        var obj = EditorUtility.InstanceIDToObject(rootInstanceId.Value);
+                        GameObject rootGo = obj as GameObject;
+                        if (rootGo == null && obj is Component rootComp) rootGo = rootComp.gameObject;
+
+                        if (rootGo == null)
+                        {
+                            Reply(ctx, 404, "{\"error\":\"rootInstanceId not found\"}");
+                            return;
+                        }
+
+                        sb.Append("{");
+                        sb.Append($"\"scene\":\"{Escape(scene.name)}\",");
+                        sb.Append("\"tree\":");
+                        BuildNode(rootGo.transform, 0);
+                        sb.Append("}");
+                    }
+                    else
+                    {
+                        var roots = scene.GetRootGameObjects();
+                        sb.Append("{");
+                        sb.Append($"\"scene\":\"{Escape(scene.name)}\",");
+                        sb.Append("\"tree\":[");
+                        int rootCount = 0;
+                        foreach (var root in roots)
+                        {
+                            if (!includeInactive && !root.activeSelf) continue;
+                            if (rootCount > 0) sb.Append(",");
+                            BuildNode(root.transform, 0);
+                            rootCount++;
+                        }
+                        sb.Append("]}");
+                    }
+
+                    Reply(ctx, 200, sb.ToString());
+                });
+
+                return;
+            }
+
+            if (ctx.Request.HttpMethod == "POST" && path == "set_component_property")
+            {
+                var body = ReadBody(ctx);
+
+                var instanceId = ExtractInt(body, "instanceId");
+                if (!instanceId.HasValue)
+                {
+                    Reply(ctx, 400, "{\"error\":\"missing instanceId\"}");
+                    return;
+                }
+
+                var typeName = ExtractString(body, "typeName");
+                if (string.IsNullOrWhiteSpace(typeName))
+                {
+                    Reply(ctx, 400, "{\"error\":\"missing typeName\"}");
+                    return;
+                }
+
+                var propertyName = ExtractString(body, "property");
+                if (string.IsNullOrWhiteSpace(propertyName))
+                {
+                    Reply(ctx, 400, "{\"error\":\"missing property\"}");
+                    return;
+                }
+
+                var undoLabel = ExtractString(body, "undoLabel");
+                if (string.IsNullOrWhiteSpace(undoLabel))
+                    undoLabel = "MCP Set Property";
+
+                EnqueueUnityAction(ctx, () =>
+                {
+                    var obj = EditorUtility.InstanceIDToObject(instanceId.Value);
+                    GameObject go = obj as GameObject;
+                    if (go == null && obj is Component objComp) go = objComp.gameObject;
+
+                    if (go == null)
+                    {
+                        Reply(ctx, 404, "{\"error\":\"GameObject not found\"}");
+                        return;
+                    }
+
+                    // Find component by full name or short name, case-insensitive
+                    Component target = null;
+                    foreach (var comp in go.GetComponents<Component>())
+                    {
+                        if (comp == null) continue;
+                        var ct = comp.GetType();
+                        if (string.Equals(ct.FullName, typeName, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(ct.Name, typeName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            target = comp;
+                            break;
+                        }
+                    }
+
+                    if (target == null)
+                    {
+                        Reply(ctx, 404, $"{{\"error\":\"component '{Escape(typeName)}' not found on GameObject\"}}");
+                        return;
+                    }
+
+                    // Find writable property or public field, case-insensitive
+                    var flags = BindingFlags.Public | BindingFlags.Instance;
+                    var memberType = target.GetType();
+                    PropertyInfo prop = null;
+                    FieldInfo field = null;
+
+                    foreach (var p in memberType.GetProperties(flags))
+                    {
+                        if (p.CanWrite && string.Equals(p.Name, propertyName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            prop = p;
+                            break;
+                        }
+                    }
+                    if (prop == null)
+                    {
+                        foreach (var f in memberType.GetFields(flags))
+                        {
+                            if (string.Equals(f.Name, propertyName, StringComparison.OrdinalIgnoreCase))
+                            {
+                                field = f;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (prop == null && field == null)
+                    {
+                        Reply(ctx, 400, $"{{\"error\":\"writable property or field '{Escape(propertyName)}' not found on {Escape(memberType.Name)}\"}}");
+                        return;
+                    }
+
+                    var valueType = prop != null ? prop.PropertyType : field.FieldType;
+                    var value = ParseJsonValue(body, valueType);
+
+                    if (value == null)
+                    {
+                        Reply(ctx, 400, $"{{\"error\":\"could not parse value for type '{Escape(valueType.Name)}'\"}}");
+                        return;
+                    }
+
+                    Undo.RecordObject(target, undoLabel);
+                    if (prop != null) prop.SetValue(target, value);
+                    else field.SetValue(target, value);
+                    EditorUtility.SetDirty(target);
+
+                    var resolvedName = prop?.Name ?? field.Name;
+                    Reply(ctx, 200, $"{{\"ok\":true,\"property\":\"{Escape(resolvedName)}\",\"typeName\":\"{Escape(memberType.Name)}\"}}");
+                });
+
+                return;
+            }
         }
         catch (Exception e)
         {
@@ -973,5 +1190,99 @@ public class UnityMcpBridgeServer
     {
         if (string.IsNullOrEmpty(s)) return "";
         return s.Replace("\\", "\\\\").Replace("\"", "\\\"");
+    }
+
+    // Extracts the JSON object under the "value" key e.g. "value": {"r":1,"g":0,...}
+    static string ExtractValueObject(string json)
+    {
+        var marker = "\"value\"";
+        var i = json.IndexOf(marker, StringComparison.Ordinal);
+        if (i < 0) return null;
+        i = json.IndexOf('{', i);
+        if (i < 0) return null;
+        int depth = 0;
+        for (int j = i; j < json.Length; j++)
+        {
+            if (json[j] == '{') depth++;
+            else if (json[j] == '}') { depth--; if (depth == 0) return json.Substring(i, j - i + 1); }
+        }
+        return null;
+    }
+
+    // Parses the "value" field from the request body into the given target type.
+    // Supports: float, double, int, bool, string, Color, Vector2, Vector3, Vector4, Quaternion, Enum.
+    static object ParseJsonValue(string body, Type targetType)
+    {
+        if (targetType == typeof(float))
+        {
+            var f = ExtractFloat(body, "value");
+            return f.HasValue ? (object)f.Value : null;
+        }
+        if (targetType == typeof(double))
+        {
+            var f = ExtractFloat(body, "value");
+            return f.HasValue ? (object)(double)f.Value : null;
+        }
+        if (targetType == typeof(int))
+        {
+            var i = ExtractInt(body, "value");
+            return i.HasValue ? (object)i.Value : null;
+        }
+        if (targetType == typeof(bool))
+        {
+            var marker = "\"value\"";
+            var idx = body.IndexOf(marker, StringComparison.Ordinal);
+            if (idx < 0) return null;
+            idx = body.IndexOf(':', idx) + 1;
+            while (idx < body.Length && char.IsWhiteSpace(body[idx])) idx++;
+            if (idx + 4 <= body.Length && body.Substring(idx, 4) == "true")  return true;
+            if (idx + 5 <= body.Length && body.Substring(idx, 5) == "false") return false;
+            return null;
+        }
+        if (targetType == typeof(string))
+            return ExtractString(body, "value");
+        if (targetType == typeof(Color))
+        {
+            var obj = ExtractValueObject(body);
+            if (obj == null) return null;
+            return new Color(
+                ExtractFloat(obj, "r") ?? 0f,
+                ExtractFloat(obj, "g") ?? 0f,
+                ExtractFloat(obj, "b") ?? 0f,
+                ExtractFloat(obj, "a") ?? 1f);
+        }
+        if (targetType == typeof(Vector2))
+        {
+            var obj = ExtractValueObject(body);
+            if (obj == null) return null;
+            return new Vector2(ExtractFloat(obj, "x") ?? 0f, ExtractFloat(obj, "y") ?? 0f);
+        }
+        if (targetType == typeof(Vector3))
+        {
+            var obj = ExtractValueObject(body);
+            if (obj == null) return null;
+            return new Vector3(ExtractFloat(obj, "x") ?? 0f, ExtractFloat(obj, "y") ?? 0f, ExtractFloat(obj, "z") ?? 0f);
+        }
+        if (targetType == typeof(Vector4))
+        {
+            var obj = ExtractValueObject(body);
+            if (obj == null) return null;
+            return new Vector4(ExtractFloat(obj, "x") ?? 0f, ExtractFloat(obj, "y") ?? 0f, ExtractFloat(obj, "z") ?? 0f, ExtractFloat(obj, "w") ?? 0f);
+        }
+        if (targetType == typeof(Quaternion))
+        {
+            var obj = ExtractValueObject(body);
+            if (obj == null) return null;
+            return new Quaternion(ExtractFloat(obj, "x") ?? 0f, ExtractFloat(obj, "y") ?? 0f, ExtractFloat(obj, "z") ?? 0f, ExtractFloat(obj, "w") ?? 1f);
+        }
+        if (targetType.IsEnum)
+        {
+            var s = ExtractString(body, "value");
+            if (s != null) { try { return Enum.Parse(targetType, s, ignoreCase: true); } catch { } }
+            var i = ExtractInt(body, "value");
+            if (i.HasValue) return Enum.ToObject(targetType, i.Value);
+            return null;
+        }
+        return null;
     }
 }
