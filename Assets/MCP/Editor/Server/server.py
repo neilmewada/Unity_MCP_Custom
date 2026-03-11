@@ -291,6 +291,22 @@ def unity_set_transform(args: SetTransformArgs) -> Dict[str, Any]:
     """
     return unity.post("/set_transform", json_body=args.model_dump(exclude_none=True))
 
+@mcp.tool()
+def unity_duplicate(args: DuplicateArgs) -> Dict[str, Any]:
+    """
+    Duplicate a GameObject. The duplicate keeps the same parent as the original
+    unless newParentInstanceId is provided. Returns the new instanceId and name.
+    """
+    return unity.post("/duplicate", json_body=args.model_dump(exclude_none=True))
+
+@mcp.tool()
+def unity_get_components(args: GetComponentsArgs) -> Dict[str, Any]:
+    """
+    Get all components on a GameObject. Returns typeName and instanceId for each
+    component, plus enabled state for Behaviours, Renderers, and Colliders.
+    """
+    return unity.get("/get_components", params=args.model_dump(exclude_none=True))
+
 if __name__ == "__main__":
     # Minimal: expose MCP over streamable HTTP (good for Inspector and most clients).
     mcp.run(transport="streamable-http")

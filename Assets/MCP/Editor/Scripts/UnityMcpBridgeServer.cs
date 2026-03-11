@@ -105,20 +105,6 @@ public class UnityMcpBridgeServer
         {
             var path = ctx.Request.Url.AbsolutePath.Trim('/');
 
-            if (ctx.Request.HttpMethod == "GET" && path == "state")
-            {
-                // This endpoint is safe to call Unity APIs (scene info),
-                // but do it on main thread and reply AFTER it runs.
-                EnqueueUnityAction(ctx, () =>
-                {
-                    var scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
-                    var roots = scene.GetRootGameObjects();
-                    var json = $"{{\"scene\":\"{Escape(scene.name)}\",\"rootCount\":{roots.Length},\"isPlaying\":{(EditorApplication.isPlaying ? "true" : "false")}}}";
-                    Reply(ctx, 200, json);
-                });
-                return;
-            }
-
             if (ctx.Request.HttpMethod == "GET" && path == "gameobjects")
             {
                 // Query params
@@ -751,6 +737,142 @@ public class UnityMcpBridgeServer
                     }
 
                     Reply(ctx, 200, "{\"ok\":true}");
+                });
+
+                return;
+            }
+
+            if (ctx.Request.HttpMethod == "GET" && path == "get_components")
+            {
+                var qs = ctx.Request.QueryString;
+
+                var instanceId = int.TryParse(qs["instanceId"], out var idVal) ? (int?)idVal : null;
+                if (!instanceId.HasValue)
+                {
+                    Reply(ctx, 400, "{\"error\":\"missing instanceId\"}");
+                    return;
+                }
+
+                bool includeTransform = true;
+                if (bool.TryParse(qs["includeTransform"], out var itVal)) includeTransform = itVal;
+
+                bool includeDisabled = true;
+                if (bool.TryParse(qs["includeDisabled"], out var idisVal)) includeDisabled = idisVal;
+
+                EnqueueUnityAction(ctx, () =>
+                {
+                    var obj = EditorUtility.InstanceIDToObject(instanceId.Value);
+                    GameObject go = obj as GameObject;
+                    if (go == null && obj is Component c) go = c.gameObject;
+
+                    if (go == null)
+                    {
+                        Reply(ctx, 404, "{\"error\":\"GameObject not found\"}");
+                        return;
+                    }
+
+                    var components = go.GetComponents<Component>();
+                    var sb = new StringBuilder();
+                    sb.Append("[");
+                    int count = 0;
+
+                    foreach (var comp in components)
+                    {
+                        if (comp == null) continue;
+                        if (comp is Transform && !includeTransform) continue;
+
+                        bool? enabled = null;
+                        if (comp is Behaviour b) enabled = b.enabled;
+                        else if (comp is Renderer renderer) enabled = renderer.enabled;
+                        else if (comp is Collider col) enabled = col.enabled;
+
+                        if (!includeDisabled && enabled.HasValue && !enabled.Value) continue;
+
+                        if (count > 0) sb.Append(",");
+                        sb.Append("{");
+                        sb.Append($"\"instanceId\":{comp.GetInstanceID()},");
+                        sb.Append($"\"typeName\":\"{Escape(comp.GetType().FullName)}\"");
+                        if (enabled.HasValue)
+                            sb.Append($",\"enabled\":{(enabled.Value ? "true" : "false")}");
+                        sb.Append("}");
+                        count++;
+                    }
+
+                    sb.Append("]");
+
+                    var json = "{"
+                        + $"\"instanceId\":{go.GetInstanceID()},"
+                        + $"\"gameObjectName\":\"{Escape(go.name)}\","
+                        + $"\"components\":{sb}"
+                        + "}";
+
+                    Reply(ctx, 200, json);
+                });
+
+                return;
+            }
+
+            if (ctx.Request.HttpMethod == "POST" && path == "duplicate")
+            {
+                var body = ReadBody(ctx);
+
+                var instanceId = ExtractInt(body, "instanceId");
+                if (!instanceId.HasValue)
+                {
+                    Reply(ctx, 400, "{\"error\":\"missing instanceId\"}");
+                    return;
+                }
+
+                int? newParentInstanceId = ExtractInt(body, "newParentInstanceId");
+                bool selectAfterDuplicate = body.IndexOf("\"selectAfterDuplicate\":true", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                var undoLabel = ExtractString(body, "undoLabel");
+                if (string.IsNullOrWhiteSpace(undoLabel))
+                    undoLabel = "MCP Duplicate";
+
+                EnqueueUnityAction(ctx, () =>
+                {
+                    var obj = EditorUtility.InstanceIDToObject(instanceId.Value);
+                    GameObject original = obj as GameObject;
+                    if (original == null && obj is Component c) original = c.gameObject;
+
+                    if (original == null)
+                    {
+                        Reply(ctx, 404, "{\"error\":\"GameObject not found\"}");
+                        return;
+                    }
+
+                    var duplicate = UnityEngine.Object.Instantiate(original);
+                    duplicate.name = original.name; // strip Unity's "(Clone)" suffix
+                    Undo.RegisterCreatedObjectUndo(duplicate, undoLabel);
+
+                    // Re-parent: explicit new parent, original's parent, or scene root
+                    if (newParentInstanceId.HasValue)
+                    {
+                        var parentObj = EditorUtility.InstanceIDToObject(newParentInstanceId.Value);
+                        GameObject parentGo = parentObj as GameObject;
+                        if (parentGo == null && parentObj is Component pc) parentGo = pc.gameObject;
+
+                        if (parentGo == null)
+                        {
+                            Undo.DestroyObjectImmediate(duplicate);
+                            Reply(ctx, 404, "{\"error\":\"newParentInstanceId not found\"}");
+                            return;
+                        }
+
+                        duplicate.transform.SetParent(parentGo.transform, worldPositionStays: true);
+                    }
+                    else
+                    {
+                        // Keep same parent as original
+                        duplicate.transform.SetParent(original.transform.parent, worldPositionStays: true);
+                    }
+
+                    if (selectAfterDuplicate)
+                        Selection.activeObject = duplicate;
+
+                    var json = $"{{\"instanceId\":{duplicate.GetInstanceID()},\"name\":\"{Escape(duplicate.name)}\"}}";
+                    Reply(ctx, 200, json);
                 });
 
                 return;
