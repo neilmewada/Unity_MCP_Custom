@@ -251,6 +251,23 @@ class SetComponentPropertyArgs(BaseModel):
     ))
     undoLabel: str = "MCP Set Property"
 
+
+class GetComponentSummaryArgs(BaseModel):
+    instanceId: int
+    typeName: str = Field(..., min_length=1, description=(
+        "Component type name, short (e.g. 'Light') or full (e.g. 'UnityEngine.Light'). "
+        "Use unity_get_components to list available components on a GameObject first."
+    ))
+
+
+class ScreenshotArgs(BaseModel):
+    view: Literal["scene", "game"] = Field("scene", description=(
+        "'scene' captures the Scene View camera (what the designer sees). "
+        "'game' captures Camera.main (what the player sees)."
+    ))
+    width: int = Field(1920, ge=64, le=3840)
+    height: int = Field(1080, ge=64, le=2160)
+
 @mcp.tool()
 def unity_list_gameobjects(args: ListGameObjectsArgs) -> Dict[str, Any]:
     """
@@ -358,6 +375,54 @@ def unity_get_components(args: GetComponentsArgs) -> Dict[str, Any]:
     component, plus enabled state for Behaviours, Renderers, and Colliders.
     """
     return unity.get("/get_components", params=args.model_dump(exclude_none=True))
+
+@mcp.tool()
+def unity_get_component_summary(args: GetComponentSummaryArgs) -> Dict[str, Any]:
+    """
+    Get all readable properties and public fields of a specific component, with their
+    current values. This is the equivalent of reading the Unity Inspector for that component.
+
+    Use this to:
+    - Discover what properties/fields exist on any component (including custom MonoBehaviours)
+    - Read current values before making relative adjustments ("increase intensity by 50%")
+    - Diagnose why an object looks or behaves a certain way
+
+    Each entry in 'properties' contains:
+    - name:     property or field name (pass directly to unity_set_component_property)
+    - type:     C# type name (Single=float, Color, Vector3, Boolean, enum name, etc.)
+    - writable: whether it can be set via unity_set_component_property
+    - value:    current value (scalars as numbers/bools, Color/Vector as objects, enums as strings)
+
+    Typical workflow:
+    1. unity_get_components(instanceId)              → find component type names
+    2. unity_get_component_summary(instanceId, type) → see all properties + current values
+    3. unity_set_component_property(...)             → set what needs changing
+    """
+    return unity.get("/component_summary", params=args.model_dump())
+
+@mcp.tool()
+def unity_screenshot(args: ScreenshotArgs) -> Dict[str, Any]:
+    """
+    Capture a screenshot of the Unity Editor and return the absolute file path.
+
+    IMPORTANT: After calling this tool, immediately read the returned 'path' using
+    your file-read capability to view the image and analyze the scene visually.
+    Use this before and after making artistic changes (lighting, materials, layout)
+    to verify the result looks correct.
+
+    - view="scene"  →  Scene View camera (what the designer sees, recommended for art work)
+    - view="game"   →  Camera.main (what the player sees in-game)
+
+    Screenshots are saved to <ProjectRoot>/MCPScreenshots/ and are NOT imported into Unity.
+
+    Typical artistic workflow:
+    1. unity_screenshot()                          → see current state
+    2. unity_set_component_property(Light, color)  → adjust lighting
+    3. unity_screenshot()                          → verify the result
+    4. Iterate until satisfied
+    """
+    result = unity.post("/screenshot", json_body=args.model_dump())
+    return result
 
 if __name__ == "__main__":
     # Minimal: expose MCP over streamable HTTP (good for Inspector and most clients).

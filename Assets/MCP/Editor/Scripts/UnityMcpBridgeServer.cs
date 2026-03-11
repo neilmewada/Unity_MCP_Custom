@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Reflection;
@@ -1094,6 +1095,188 @@ public class UnityMcpBridgeServer
 
                 return;
             }
+
+            if (ctx.Request.HttpMethod == "POST" && path == "screenshot")
+            {
+                var body = ReadBody(ctx);
+
+                var view = ExtractString(body, "view");
+                if (string.IsNullOrWhiteSpace(view)) view = "scene";
+
+                int width = 1920;
+                int height = 1080;
+                var w = ExtractInt(body, "width");
+                var h = ExtractInt(body, "height");
+                if (w.HasValue) width  = Mathf.Clamp(w.Value, 64, 3840);
+                if (h.HasValue) height = Mathf.Clamp(h.Value, 64, 2160);
+
+                EnqueueUnityAction(ctx, () =>
+                {
+                    // Resolve camera
+                    Camera cam = null;
+                    if (string.Equals(view, "scene", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var sv = SceneView.lastActiveSceneView;
+                        if (sv != null) cam = sv.camera;
+                    }
+                    if (cam == null)
+                        cam = Camera.main;
+                    if (cam == null)
+                    {
+                        // Last resort: first enabled camera in scene
+                        var allCams = UnityEngine.Object.FindObjectsOfType<Camera>();
+                        foreach (var c in allCams) { if (c.enabled) { cam = c; break; } }
+                    }
+                    if (cam == null)
+                    {
+                        Reply(ctx, 500, "{\"error\":\"no camera found to capture\"}");
+                        return;
+                    }
+
+                    // Render to texture
+                    var rt = new RenderTexture(width, height, 24, RenderTextureFormat.ARGB32);
+                    var prevTarget = cam.targetTexture;
+                    cam.targetTexture = rt;
+                    cam.Render();
+                    cam.targetTexture = prevTarget;
+
+                    RenderTexture.active = rt;
+                    var tex = new Texture2D(width, height, TextureFormat.RGB24, false);
+                    tex.ReadPixels(new Rect(0, 0, width, height), 0, 0);
+                    tex.Apply();
+                    RenderTexture.active = null;
+                    UnityEngine.Object.DestroyImmediate(rt);
+
+                    // Save PNG outside Assets/ to avoid Unity importing it
+                    var screenshotDir = System.IO.Path.Combine(Application.dataPath, "..", "MCPScreenshots");
+                    System.IO.Directory.CreateDirectory(screenshotDir);
+                    var filename = $"screenshot_{DateTime.Now:yyyyMMdd_HHmmss}.png";
+                    var fullPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(screenshotDir, filename));
+
+                    var bytes = tex.EncodeToPNG();
+                    UnityEngine.Object.DestroyImmediate(tex);
+                    System.IO.File.WriteAllBytes(fullPath, bytes);
+
+                    var escapedPath = Escape(fullPath.Replace("\\", "/"));
+                    Reply(ctx, 200, $"{{\"ok\":true,\"path\":\"{escapedPath}\",\"view\":\"{Escape(view)}\",\"width\":{width},\"height\":{height}}}");
+                });
+
+                return;
+            }
+
+            if (ctx.Request.HttpMethod == "GET" && path == "component_summary")
+            {
+                var qs = ctx.Request.QueryString;
+
+                var instanceId = int.TryParse(qs["instanceId"], out var idVal) ? (int?)idVal : null;
+                if (!instanceId.HasValue)
+                {
+                    Reply(ctx, 400, "{\"error\":\"missing instanceId\"}");
+                    return;
+                }
+
+                var typeName = qs["typeName"];
+                if (string.IsNullOrWhiteSpace(typeName))
+                {
+                    Reply(ctx, 400, "{\"error\":\"missing typeName\"}");
+                    return;
+                }
+
+                EnqueueUnityAction(ctx, () =>
+                {
+                    var obj = EditorUtility.InstanceIDToObject(instanceId.Value);
+                    GameObject go = obj as GameObject;
+                    if (go == null && obj is Component objComp) go = objComp.gameObject;
+
+                    if (go == null)
+                    {
+                        Reply(ctx, 404, "{\"error\":\"GameObject not found\"}");
+                        return;
+                    }
+
+                    // Find component by full or short name, case-insensitive
+                    Component target = null;
+                    foreach (var comp in go.GetComponents<Component>())
+                    {
+                        if (comp == null) continue;
+                        var ct = comp.GetType();
+                        if (string.Equals(ct.FullName, typeName, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(ct.Name,     typeName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            target = comp;
+                            break;
+                        }
+                    }
+
+                    if (target == null)
+                    {
+                        Reply(ctx, 404, $"{{\"error\":\"component '{Escape(typeName)}' not found on GameObject\"}}");
+                        return;
+                    }
+
+                    var compType = target.GetType();
+                    var flags    = BindingFlags.Public | BindingFlags.Instance;
+                    var sb       = new StringBuilder();
+                    sb.Append("[");
+                    int count = 0;
+
+                    // Readable properties
+                    foreach (var prop in compType.GetProperties(flags))
+                    {
+                        if (!prop.CanRead || prop.GetIndexParameters().Length > 0) continue;
+
+                        object val;
+                        try { val = prop.GetValue(target); }
+                        catch { continue; } // skip props that throw (e.g. Renderer.material clones)
+
+                        var serialized = SerializeValue(val, prop.PropertyType);
+                        if (serialized == null) continue; // skip unsupported types
+
+                        if (count > 0) sb.Append(",");
+                        sb.Append("{");
+                        sb.Append($"\"name\":\"{Escape(prop.Name)}\",");
+                        sb.Append($"\"type\":\"{Escape(prop.PropertyType.Name)}\",");
+                        sb.Append($"\"writable\":{(prop.CanWrite ? "true" : "false")},");
+                        sb.Append($"\"value\":{serialized}");
+                        sb.Append("}");
+                        count++;
+                    }
+
+                    // Public instance fields (common on MonoBehaviours)
+                    foreach (var field in compType.GetFields(flags))
+                    {
+                        object val;
+                        try { val = field.GetValue(target); }
+                        catch { continue; }
+
+                        var serialized = SerializeValue(val, field.FieldType);
+                        if (serialized == null) continue;
+
+                        if (count > 0) sb.Append(",");
+                        sb.Append("{");
+                        sb.Append($"\"name\":\"{Escape(field.Name)}\",");
+                        sb.Append($"\"type\":\"{Escape(field.FieldType.Name)}\",");
+                        sb.Append($"\"writable\":true,");
+                        sb.Append($"\"value\":{serialized}");
+                        sb.Append("}");
+                        count++;
+                    }
+
+                    sb.Append("]");
+
+                    var json = "{"
+                        + $"\"instanceId\":{target.GetInstanceID()},"
+                        + $"\"gameObjectName\":\"{Escape(go.name)}\","
+                        + $"\"typeName\":\"{Escape(compType.Name)}\","
+                        + $"\"fullTypeName\":\"{Escape(compType.FullName)}\","
+                        + $"\"properties\":{sb}"
+                        + "}";
+
+                    Reply(ctx, 200, json);
+                });
+
+                return;
+            }
         }
         catch (Exception e)
         {
@@ -1207,6 +1390,73 @@ public class UnityMcpBridgeServer
             else if (json[j] == '}') { depth--; if (depth == 0) return json.Substring(i, j - i + 1); }
         }
         return null;
+    }
+
+    // Serializes a value to a JSON fragment. Returns null for unsupported types (caller skips them).
+    // Supports: float, double, int, long, bool, string, Color, Vector2/3/4, Quaternion, Enum, UnityEngine.Object.
+    static string SerializeValue(object val, Type type)
+    {
+        if (val == null) return "null";
+
+        if (type == typeof(float))   return ((float)val).ToString("G6", CultureInfo.InvariantCulture);
+        if (type == typeof(double))  return ((double)val).ToString("G6", CultureInfo.InvariantCulture);
+        if (type == typeof(int))     return ((int)val).ToString();
+        if (type == typeof(long))    return ((long)val).ToString();
+        if (type == typeof(short))   return ((short)val).ToString();
+        if (type == typeof(byte))    return ((byte)val).ToString();
+        if (type == typeof(bool))    return (bool)val ? "true" : "false";
+        if (type == typeof(string))  return $"\"{Escape((string)val)}\"";
+
+        if (type == typeof(Color))
+        {
+            var c = (Color)val;
+            return $"{{\"r\":{c.r.ToString("G6", CultureInfo.InvariantCulture)},"
+                 + $"\"g\":{c.g.ToString("G6", CultureInfo.InvariantCulture)},"
+                 + $"\"b\":{c.b.ToString("G6", CultureInfo.InvariantCulture)},"
+                 + $"\"a\":{c.a.ToString("G6", CultureInfo.InvariantCulture)}}}";
+        }
+        if (type == typeof(Vector2))
+        {
+            var v = (Vector2)val;
+            return $"{{\"x\":{v.x.ToString("G6", CultureInfo.InvariantCulture)},"
+                 + $"\"y\":{v.y.ToString("G6", CultureInfo.InvariantCulture)}}}";
+        }
+        if (type == typeof(Vector3))
+        {
+            var v = (Vector3)val;
+            return $"{{\"x\":{v.x.ToString("G6", CultureInfo.InvariantCulture)},"
+                 + $"\"y\":{v.y.ToString("G6", CultureInfo.InvariantCulture)},"
+                 + $"\"z\":{v.z.ToString("G6", CultureInfo.InvariantCulture)}}}";
+        }
+        if (type == typeof(Vector4))
+        {
+            var v = (Vector4)val;
+            return $"{{\"x\":{v.x.ToString("G6", CultureInfo.InvariantCulture)},"
+                 + $"\"y\":{v.y.ToString("G6", CultureInfo.InvariantCulture)},"
+                 + $"\"z\":{v.z.ToString("G6", CultureInfo.InvariantCulture)},"
+                 + $"\"w\":{v.w.ToString("G6", CultureInfo.InvariantCulture)}}}";
+        }
+        if (type == typeof(Quaternion))
+        {
+            var q = (Quaternion)val;
+            return $"{{\"x\":{q.x.ToString("G6", CultureInfo.InvariantCulture)},"
+                 + $"\"y\":{q.y.ToString("G6", CultureInfo.InvariantCulture)},"
+                 + $"\"z\":{q.z.ToString("G6", CultureInfo.InvariantCulture)},"
+                 + $"\"w\":{q.w.ToString("G6", CultureInfo.InvariantCulture)}}}";
+        }
+        if (type.IsEnum)
+            return $"\"{Escape(val.ToString())}\"";
+
+        if (typeof(UnityEngine.Object).IsAssignableFrom(type))
+        {
+            var uobj = val as UnityEngine.Object;
+            if (uobj == null) return "null";
+            return $"{{\"instanceId\":{uobj.GetInstanceID()},"
+                 + $"\"name\":\"{Escape(uobj.name)}\","
+                 + $"\"type\":\"{Escape(uobj.GetType().Name)}\"}}";
+        }
+
+        return null; // unsupported type — caller skips this entry
     }
 
     // Parses the "value" field from the request body into the given target type.
