@@ -1,0 +1,855 @@
+﻿using System;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Net;
+using System.Text;
+using System.Threading;
+using UnityEditor;
+using UnityEngine;
+
+
+public class UnityMcpBridgeServer
+{
+    static UnityMcpBridgeServer _instance;
+    
+    public static UnityMcpBridgeServer GetOrCreate() => _instance ??= new UnityMcpBridgeServer();
+
+    readonly ConcurrentQueue<Action> _mainThread = new ConcurrentQueue<Action>();
+    readonly ConcurrentQueue<string> _logs = new ConcurrentQueue<string>();
+
+    HttpListener _listener;
+    Thread _thread;
+    volatile bool _running;
+
+    string _baseUrl;
+
+    public bool IsRunning => _running;
+    public string BaseUrl => _baseUrl ?? "http://127.0.0.1:????/";
+
+    public void Start(int port)
+    {
+        // Bind to localhost only by default (much safer)
+        var host = "127.0.0.1";
+        // "+" tells HttpListener to accept any host for that port, but may require URLACL/admin on Windows.
+        // For dev: prefer 127.0.0.1 to avoid permissions trouble.
+        var prefix = $"http://{host}:{port}/";
+        
+        _listener = new HttpListener();
+        _listener.Prefixes.Add(prefix);
+        _listener.Start();
+
+        _baseUrl = $"http://127.0.0.1:{port}/"; // what clients should use (even if host="+")
+        _running = true;
+
+        _thread = new Thread(ListenLoop) { IsBackground = true, Name = "UnityMcpHttpServer" };
+        _thread.Start();
+    }
+
+    public void Stop()
+    {
+        if (!_running) return;
+        _running = false;
+
+        try { _listener?.Stop(); } catch { }
+        try { _listener?.Close(); } catch { }
+
+        _listener = null;
+        _thread = null;
+
+        Log("Server stopped.");
+    }
+
+    public void PumpMainThread()
+    {
+        while (_mainThread.TryDequeue(out var a))
+        {
+            try { a.Invoke(); }
+            catch (Exception e) { Log("Main-thread error: " + e.Message); }
+        }
+    }
+
+    void ListenLoop()
+    {
+        Log("Listener thread started.");
+        while (_running)
+        {
+            HttpListenerContext ctx = null;
+            try
+            {
+                ctx = _listener.GetContext();
+            }
+            catch (Exception)
+            {
+                // Likely stopping
+                if (_running) Log("Listener error (GetContext).");
+                break;
+            }
+
+            // Handle request per-connection (don’t block listener loop)
+            ThreadPool.QueueUserWorkItem(_ => SafeHandle(ctx));
+        }
+
+        Log("Listener thread exited.");
+    }
+
+    public void Log(string message)
+    {
+        Debug.Log($"[{DateTime.Now:HH:mm:ss}] {message}");
+        _logs.Enqueue($"[{DateTime.Now:HH:mm:ss}] {message}");
+        while (_logs.Count > 1000) _logs.TryDequeue(out _);
+    }
+
+    void SafeHandle(HttpListenerContext ctx)
+    {
+        try
+        {
+            var path = ctx.Request.Url.AbsolutePath.Trim('/');
+
+            if (ctx.Request.HttpMethod == "GET" && path == "state")
+            {
+                // This endpoint is safe to call Unity APIs (scene info),
+                // but do it on main thread and reply AFTER it runs.
+                EnqueueUnityAction(ctx, () =>
+                {
+                    var scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+                    var roots = scene.GetRootGameObjects();
+                    var json = $"{{\"scene\":\"{Escape(scene.name)}\",\"rootCount\":{roots.Length},\"isPlaying\":{(EditorApplication.isPlaying ? "true" : "false")}}}";
+                    Reply(ctx, 200, json);
+                });
+                return;
+            }
+
+            if (ctx.Request.HttpMethod == "GET" && path == "gameobjects")
+            {
+                // Query params
+                var qs = ctx.Request.QueryString;
+
+                string nameMatch = qs["nameMatch"] ?? "contains";
+                string nameValue = qs["nameValue"]; // optional
+
+                string pathPrefix = qs["pathPrefix"]; // optional
+                string tag = qs["tag"];               // optional
+
+                int? layer = null;
+                if (int.TryParse(qs["layer"], out var layerVal)) layer = layerVal;
+
+                bool? isActive = null;
+                if (bool.TryParse(qs["isActiveInHierarchy"], out var activeVal)) isActive = activeVal;
+
+                int limit = 200;
+                if (int.TryParse(qs["limit"], out var limitVal)) limit = Mathf.Clamp(limitVal, 1, 2000);
+
+                bool includePaths = true;
+                if (bool.TryParse(qs["includePaths"], out var includePathsVal)) includePaths = includePathsVal;
+
+                string hasComponentsRaw = qs["hasComponents"]; // comma-separated full names
+                string[] requiredComponentTypeNames = null;
+                if (!string.IsNullOrWhiteSpace(hasComponentsRaw))
+                    requiredComponentTypeNames = hasComponentsRaw.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+
+                // Helper: resolve type name -> System.Type (minimal, but works for most UnityEngine / user scripts)
+                Type ResolveType(string fullName)
+                {
+                    if (string.IsNullOrWhiteSpace(fullName)) return null;
+
+                    // Try direct first (works if assembly-qualified or in mscorlib)
+                    var t = Type.GetType(fullName, throwOnError: false);
+                    if (t != null) return t;
+
+                    // Search loaded assemblies
+                    var asms = AppDomain.CurrentDomain.GetAssemblies();
+                    for (int i = 0; i < asms.Length; i++)
+                    {
+                        t = asms[i].GetType(fullName, throwOnError: false);
+                        if (t != null) return t;
+                    }
+                    return null;
+                }
+
+                // Helper: compute hierarchy path "/Root/Child"
+                string GetPath(GameObject go)
+                {
+                    if (!includePaths) return null;
+                    var sbPath = new StringBuilder();
+                    var t = go.transform;
+                    while (t != null)
+                    {
+                        sbPath.Insert(0, "/" + t.name);
+                        t = t.parent;
+                    }
+                    return sbPath.ToString();
+                }
+
+                // Helper: name match
+                bool NameMatches(string goName)
+                {
+                    if (string.IsNullOrEmpty(nameValue)) return true;
+
+                    if (nameMatch == "exact")
+                        return string.Equals(goName, nameValue, StringComparison.Ordinal);
+
+                    if (nameMatch == "regex")
+                    {
+                        try { return System.Text.RegularExpressions.Regex.IsMatch(goName, nameValue); }
+                        catch { return false; }
+                    }
+
+                    // default "contains"
+                    return goName != null && goName.IndexOf(nameValue, StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+
+                // Helper: component requirement
+                bool HasRequiredComponents(GameObject go)
+                {
+                    if (requiredComponentTypeNames == null || requiredComponentTypeNames.Length == 0)
+                        return true;
+
+                    for (int i = 0; i < requiredComponentTypeNames.Length; i++)
+                    {
+                        var tn = requiredComponentTypeNames[i].Trim();
+                        if (string.IsNullOrEmpty(tn)) continue;
+
+                        var type = ResolveType(tn);
+                        if (type == null) return false; // can't resolve => treat as missing
+
+                        if (go.GetComponent(type) == null)
+                            return false;
+                    }
+                    return true;
+                }
+
+                EnqueueUnityAction(ctx, () =>
+                {
+                    var scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+                    var roots = scene.GetRootGameObjects();
+
+                    var itemsJson = new StringBuilder();
+                    itemsJson.Append("[");
+                    int count = 0;
+                    bool truncated = false;
+
+                    // Traverse all GOs in active scene
+                    for (int r = 0; r < roots.Length; r++)
+                    {
+                        var root = roots[r];
+                        if (root == null) continue;
+
+                        // GetComponentsInChildren(true) returns root too
+                        var all = root.GetComponentsInChildren<Transform>(true);
+                        for (int i = 0; i < all.Length; i++)
+                        {
+                            var tr = all[i];
+                            if (tr == null) continue;
+
+                            var go = tr.gameObject;
+                            if (go == null) continue;
+
+                            // Filters
+                            if (isActive.HasValue && go.activeInHierarchy != isActive.Value) continue;
+                            if (!string.IsNullOrEmpty(tag))
+                            {
+                                // CompareTag throws if tag doesn't exist; guard
+                                try { if (!go.CompareTag(tag)) continue; }
+                                catch { continue; }
+                            }
+                            if (layer.HasValue && go.layer != layer.Value) continue;
+                            if (!NameMatches(go.name)) continue;
+
+                            var p = includePaths ? GetPath(go) : null;
+                            if (!string.IsNullOrEmpty(pathPrefix) && includePaths)
+                            {
+                                if (p == null || !p.StartsWith(pathPrefix, StringComparison.Ordinal))
+                                    continue;
+                            }
+
+                            if (!HasRequiredComponents(go)) continue;
+
+                            // Respect limit
+                            if (count >= limit)
+                            {
+                                truncated = true;
+                                break;
+                            }
+
+                            if (count > 0) itemsJson.Append(",");
+
+                            itemsJson.Append("{");
+                            itemsJson.Append($"\"instanceId\":{go.GetInstanceID()},");
+                            itemsJson.Append($"\"name\":\"{Escape(go.name)}\",");
+                            if (includePaths)
+                                itemsJson.Append($"\"path\":\"{Escape(p ?? "")}\",");
+                            itemsJson.Append($"\"tag\":\"{Escape(go.tag)}\",");
+                            itemsJson.Append($"\"layer\":{go.layer},");
+                            itemsJson.Append($"\"activeInHierarchy\":{(go.activeInHierarchy ? "true" : "false")}");
+                            itemsJson.Append("}");
+
+                            count++;
+                        }
+
+                        if (truncated) break;
+                    }
+
+                    itemsJson.Append("]");
+
+                    var json =
+                        "{"
+                        + $"\"count\":{count},"
+                        + $"\"items\":{itemsJson},"
+                        + $"\"truncated\":{(truncated ? "true" : "false")}"
+                        + "}";
+
+                    Reply(ctx, 200, json);
+                });
+
+                return;
+            }
+
+            if (ctx.Request.HttpMethod == "POST" && path == "create_gameobject")
+            {
+                var body = ReadBody(ctx);
+
+                // name
+                var name = ExtractString(body, "name");
+                if (string.IsNullOrWhiteSpace(name))
+                    name = "New GameObject";
+
+                // optional
+                var undoLabel = ExtractString(body, "undoLabel");
+                if (string.IsNullOrWhiteSpace(undoLabel))
+                    undoLabel = "MCP Create GameObject";
+
+                var space = ExtractString(body, "space");
+                if (string.IsNullOrWhiteSpace(space))
+                    space = "world"; // default
+
+                var rotationMode = ExtractString(body, "rotationMode");
+                if (string.IsNullOrWhiteSpace(rotationMode))
+                    rotationMode = "euler";
+
+                // parentInstanceId
+                int? parentInstanceId = ExtractInt(body, "parentInstanceId");
+
+                // very minimal bool parse for selectAfterCreate
+                // (your tiny JSON helpers don’t parse booleans yet)
+                bool selectAfterCreate = body.IndexOf("\"selectAfterCreate\":true", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                // Extract nested vectors by scoping to object substring (simple + works for MVP)
+                static string ExtractObject(string json, string key)
+                {
+                    var marker = $"\"{key}\"";
+                    var i = json.IndexOf(marker, StringComparison.Ordinal);
+                    if (i < 0) return null;
+                    i = json.IndexOf('{', i);
+                    if (i < 0) return null;
+
+                    int depth = 0;
+                    for (int j = i; j < json.Length; j++)
+                    {
+                        if (json[j] == '{') depth++;
+                        else if (json[j] == '}')
+                        {
+                            depth--;
+                            if (depth == 0)
+                                return json.Substring(i, j - i + 1);
+                        }
+                    }
+                    return null;
+                }
+
+                static bool TryParseVec3(string objJson, out Vector3 v)
+                {
+                    v = default;
+                    if (string.IsNullOrWhiteSpace(objJson)) return false;
+
+                    var x = ExtractFloat(objJson, "x");
+                    var y = ExtractFloat(objJson, "y");
+                    var z = ExtractFloat(objJson, "z");
+                    if (!x.HasValue || !y.HasValue || !z.HasValue) return false;
+
+                    v = new Vector3(x.Value, y.Value, z.Value);
+                    return true;
+                }
+
+                static bool TryParseQuat(string objJson, out Quaternion q)
+                {
+                    q = default;
+                    if (string.IsNullOrWhiteSpace(objJson)) return false;
+
+                    var x = ExtractFloat(objJson, "x");
+                    var y = ExtractFloat(objJson, "y");
+                    var z = ExtractFloat(objJson, "z");
+                    var w = ExtractFloat(objJson, "w");
+                    if (!x.HasValue || !y.HasValue || !z.HasValue || !w.HasValue) return false;
+
+                    q = new Quaternion(x.Value, y.Value, z.Value, w.Value);
+                    return true;
+                }
+
+                // nested objects
+                var posObj = ExtractObject(body, "position");
+                var rotObj = ExtractObject(body, "rotation");
+                var quatObj = ExtractObject(body, "quaternion");
+                var scaleObj = ExtractObject(body, "scale");
+
+                bool hasPos = TryParseVec3(posObj, out var position);
+                bool hasRotEuler = TryParseVec3(rotObj, out var rotationEuler);
+                bool hasScale = TryParseVec3(scaleObj, out var scale);
+                bool hasQuat = TryParseQuat(quatObj, out var quat);
+
+                EnqueueUnityAction(ctx, () =>
+                {
+                    // Create GO + Undo
+                    var go = new GameObject(name);
+                    Undo.RegisterCreatedObjectUndo(go, undoLabel);
+
+                    // Parent if provided
+                    if (parentInstanceId.HasValue)
+                    {
+                        var parentObj = EditorUtility.InstanceIDToObject(parentInstanceId.Value);
+                        var parentGo = parentObj as GameObject;
+                        if (parentGo == null && parentObj is Component comp) parentGo = comp.gameObject;
+
+                        if (parentGo == null)
+                        {
+                            // Destroy created object (undo will also handle, but be explicit)
+                            Undo.DestroyObjectImmediate(go);
+                            Reply(ctx, 404, "{\"error\":\"parentInstanceId not found\"}");
+                            return;
+                        }
+
+                        go.transform.SetParent(parentGo.transform, worldPositionStays: true);
+                    }
+
+                    bool local = string.Equals(space, "local", StringComparison.OrdinalIgnoreCase);
+
+                    // Apply transforms (only if provided)
+                    if (hasPos)
+                    {
+                        if (local) go.transform.localPosition = position;
+                        else go.transform.position = position;
+                    }
+
+                    if (hasScale)
+                    {
+                        if (local) go.transform.localScale = scale;
+                        else
+                        {
+                            // World scale is not directly settable; MVP choice:
+                            // apply to localScale (common expectation) even for "world"
+                            go.transform.localScale = scale;
+                        }
+                    }
+
+                    // Rotation
+                    if (string.Equals(rotationMode, "quaternion", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (hasQuat)
+                        {
+                            if (local) go.transform.localRotation = quat;
+                            else go.transform.rotation = quat;
+                        }
+                    }
+                    else
+                    {
+                        // Euler
+                        if (hasRotEuler)
+                        {
+                            var q = Quaternion.Euler(rotationEuler);
+                            if (local) go.transform.localRotation = q;
+                            else go.transform.rotation = q;
+                        }
+                    }
+
+                    if (selectAfterCreate)
+                        Selection.activeObject = go;
+
+                    // Build minimal response
+                    // Path building is optional; keeping minimal (name + id)
+                    var json = $"{{\"instanceId\":{go.GetInstanceID()},\"name\":\"{Escape(go.name)}\"}}";
+                    Reply(ctx, 200, json);
+                });
+
+                return;
+            }
+
+            if (ctx.Request.HttpMethod == "POST" && path == "destroy")
+            {
+                var body = ReadBody(ctx);
+
+                var instanceId = ExtractInt(body, "instanceId");
+                if (!instanceId.HasValue)
+                {
+                    Reply(ctx, 400, "{\"error\":\"missing instanceId\"}");
+                    return;
+                }
+
+                var mode = ExtractString(body, "mode");
+                if (string.IsNullOrWhiteSpace(mode))
+                    mode = "undoable";
+
+                var undoLabel = ExtractString(body, "undoLabel");
+                if (string.IsNullOrWhiteSpace(undoLabel))
+                    undoLabel = "MCP Destroy";
+
+                EnqueueUnityAction(ctx, () =>
+                {
+                    var obj = EditorUtility.InstanceIDToObject(instanceId.Value);
+                    if (obj == null)
+                    {
+                        Reply(ctx, 404, "{\"error\":\"not found\"}");
+                        return;
+                    }
+
+                    // Optional: block destroying the active scene root objects while playing, etc.
+                    // For now: minimal.
+
+                    if (string.Equals(mode, "immediate", StringComparison.OrdinalIgnoreCase))
+                    {
+                        UnityEngine.Object.DestroyImmediate(obj);
+                    }
+                    else
+                    {
+                        // Undoable
+                        // If it's a Component, DestroyObjectImmediate also works and will remove the component.
+                        // But in our API, instanceId should usually be the GameObject ID.
+                        Undo.DestroyObjectImmediate(obj);
+                    }
+
+                    Reply(ctx, 200, "{\"ok\":true}");
+                });
+
+                return;
+            }
+
+            if (ctx.Request.HttpMethod == "POST" && path == "add_component")
+            {
+                var body = ReadBody(ctx);
+
+                var instanceId = ExtractInt(body, "instanceId");
+                var typeName = ExtractString(body, "typeName");
+
+                if (!instanceId.HasValue)
+                {
+                    Reply(ctx, 400, "{\"error\":\"missing instanceId\"}");
+                    return;
+                }
+                if (string.IsNullOrWhiteSpace(typeName))
+                {
+                    Reply(ctx, 400, "{\"error\":\"missing typeName\"}");
+                    return;
+                }
+
+                var undoLabel = ExtractString(body, "undoLabel");
+                if (string.IsNullOrWhiteSpace(undoLabel))
+                    undoLabel = "MCP Add Component";
+
+                // Minimal bool parse (your tiny helpers don't parse booleans)
+                bool allowMultiple = true;
+                if (body.IndexOf("\"allowMultiple\":false", StringComparison.OrdinalIgnoreCase) >= 0)
+                    allowMultiple = false;
+
+                // Resolve Type by full name across loaded assemblies
+                Type ResolveType(string fullName)
+                {
+                    if (string.IsNullOrWhiteSpace(fullName)) return null;
+
+                    var t = Type.GetType(fullName, throwOnError: false);
+                    if (t != null) return t;
+
+                    var asms = AppDomain.CurrentDomain.GetAssemblies();
+                    for (int i = 0; i < asms.Length; i++)
+                    {
+                        t = asms[i].GetType(fullName, throwOnError: false);
+                        if (t != null) return t;
+                    }
+                    return null;
+                }
+
+                EnqueueUnityAction(ctx, () =>
+                {
+                    var obj = EditorUtility.InstanceIDToObject(instanceId.Value);
+
+                    GameObject go = obj as GameObject;
+                    if (go == null && obj is Component c) go = c.gameObject;
+
+                    if (go == null)
+                    {
+                        Reply(ctx, 404, "{\"error\":\"GameObject not found\"}");
+                        return;
+                    }
+
+                    var t = ResolveType(typeName);
+                    if (t == null)
+                    {
+                        Reply(ctx, 400, $"{{\"error\":\"type not found: {Escape(typeName)}\"}}");
+                        return;
+                    }
+
+                    if (!typeof(Component).IsAssignableFrom(t))
+                    {
+                        Reply(ctx, 400, $"{{\"error\":\"type is not a Component: {Escape(typeName)}\"}}");
+                        return;
+                    }
+
+                    if (!allowMultiple)
+                    {
+                        var existing = go.GetComponent(t);
+                        if (existing != null)
+                        {
+                            Reply(ctx, 409, $"{{\"error\":\"component already exists\",\"componentInstanceId\":{existing.GetInstanceID()}}}");
+                            return;
+                        }
+                    }
+
+                    Undo.RecordObject(go, undoLabel);
+                    var comp = Undo.AddComponent(go, t);
+                    if (comp == null)
+                    {
+                        Reply(ctx, 500, "{\"error\":\"failed to add component\"}");
+                        return;
+                    }
+
+                    var json = $"{{\"componentInstanceId\":{comp.GetInstanceID()},\"typeName\":\"{Escape(typeName)}\"}}";
+                    Reply(ctx, 200, json);
+                });
+
+                return;
+            }
+
+            if (ctx.Request.HttpMethod == "POST" && path == "set_transform")
+            {
+                var body = ReadBody(ctx);
+
+                var instanceId = ExtractInt(body, "instanceId");
+                if (!instanceId.HasValue)
+                {
+                    Reply(ctx, 400, "{\"error\":\"missing instanceId\"}");
+                    return;
+                }
+
+                var space = ExtractString(body, "space");
+                if (string.IsNullOrWhiteSpace(space))
+                    space = "world";
+
+                var rotationMode = ExtractString(body, "rotationMode");
+                if (string.IsNullOrWhiteSpace(rotationMode))
+                    rotationMode = "euler";
+
+                var undoLabel = ExtractString(body, "undoLabel");
+                if (string.IsNullOrWhiteSpace(undoLabel))
+                    undoLabel = "MCP Set Transform";
+
+                // Local helper: extract nested object JSON by key ("position", "rotation", "scale", "quaternion")
+                static string ExtractObject(string json, string key)
+                {
+                    var marker = $"\"{key}\"";
+                    var i = json.IndexOf(marker, StringComparison.Ordinal);
+                    if (i < 0) return null;
+
+                    i = json.IndexOf('{', i);
+                    if (i < 0) return null;
+
+                    int depth = 0;
+                    for (int j = i; j < json.Length; j++)
+                    {
+                        if (json[j] == '{') depth++;
+                        else if (json[j] == '}')
+                        {
+                            depth--;
+                            if (depth == 0)
+                                return json.Substring(i, j - i + 1);
+                        }
+                    }
+                    return null;
+                }
+
+                static bool TryParseVec3(string objJson, out Vector3 v)
+                {
+                    v = default;
+                    if (string.IsNullOrWhiteSpace(objJson)) return false;
+
+                    var x = ExtractFloat(objJson, "x");
+                    var y = ExtractFloat(objJson, "y");
+                    var z = ExtractFloat(objJson, "z");
+                    if (!x.HasValue || !y.HasValue || !z.HasValue) return false;
+
+                    v = new Vector3(x.Value, y.Value, z.Value);
+                    return true;
+                }
+
+                static bool TryParseQuat(string objJson, out Quaternion q)
+                {
+                    q = default;
+                    if (string.IsNullOrWhiteSpace(objJson)) return false;
+
+                    var x = ExtractFloat(objJson, "x");
+                    var y = ExtractFloat(objJson, "y");
+                    var z = ExtractFloat(objJson, "z");
+                    var w = ExtractFloat(objJson, "w");
+                    if (!x.HasValue || !y.HasValue || !z.HasValue || !w.HasValue) return false;
+
+                    q = new Quaternion(x.Value, y.Value, z.Value, w.Value);
+                    return true;
+                }
+
+                var posObj = ExtractObject(body, "position");
+                var rotObj = ExtractObject(body, "rotation");
+                var scaleObj = ExtractObject(body, "scale");
+                var quatObj = ExtractObject(body, "quaternion");
+
+                bool hasPos = TryParseVec3(posObj, out var position);
+                bool hasRotEuler = TryParseVec3(rotObj, out var rotEuler);
+                bool hasScale = TryParseVec3(scaleObj, out var scale);
+                bool hasQuat = TryParseQuat(quatObj, out var quat);
+
+                bool local = string.Equals(space, "local", StringComparison.OrdinalIgnoreCase);
+
+                EnqueueUnityAction(ctx, () =>
+                {
+                    var obj = EditorUtility.InstanceIDToObject(instanceId.Value);
+
+                    GameObject go = obj as GameObject;
+                    if (go == null && obj is Component c) go = c.gameObject;
+
+                    if (go == null)
+                    {
+                        Reply(ctx, 404, "{\"error\":\"GameObject not found\"}");
+                        return;
+                    }
+
+                    var tr = go.transform;
+                    Undo.RecordObject(tr, undoLabel);
+
+                    if (hasPos)
+                    {
+                        if (local) tr.localPosition = position;
+                        else tr.position = position;
+                    }
+
+                    if (hasScale)
+                    {
+                        // Note: "world scale" isn't directly settable; MVP sets localScale.
+                        tr.localScale = scale;
+                    }
+
+                    if (string.Equals(rotationMode, "quaternion", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (hasQuat)
+                        {
+                            if (local) tr.localRotation = quat;
+                            else tr.rotation = quat;
+                        }
+                    }
+                    else
+                    {
+                        if (hasRotEuler)
+                        {
+                            var q = Quaternion.Euler(rotEuler);
+                            if (local) tr.localRotation = q;
+                            else tr.rotation = q;
+                        }
+                    }
+
+                    Reply(ctx, 200, "{\"ok\":true}");
+                });
+
+                return;
+            }
+        }
+        catch (Exception e)
+        {
+            try { Reply(ctx, 500, $"{{\"error\":\"{Escape(e.Message)}\"}}"); } catch { }
+            Log("Request error: " + e.Message);
+            return;
+        }
+
+        Reply(ctx, 404, "{\"error\":\"unknown route\"}");
+        return;
+    }
+
+    static void Reply(HttpListenerContext ctx, int status, string body)
+    {
+        var bytes = Encoding.UTF8.GetBytes(body ?? "");
+        ctx.Response.StatusCode = status;
+        ctx.Response.ContentType = "application/json; charset=utf-8";
+        ctx.Response.ContentLength64 = bytes.Length;
+        ctx.Response.OutputStream.Write(bytes, 0, bytes.Length);
+        ctx.Response.OutputStream.Close();
+    }
+
+    void EnqueueUnityAction(HttpListenerContext ctx, Action unityAction)
+    {
+        // Important: ctx.Response must be written exactly once.
+        // We enqueue the action so it runs on Unity main thread.
+        _mainThread.Enqueue(() =>
+        {
+            try
+            {
+                unityAction();
+            }
+            catch (Exception e)
+            {
+                Reply(ctx, 500, $"{{\"error\":\"{Escape(e.Message)}\"}}");
+                Log("Unity action failed: " + e.Message);
+            }
+        });
+    }
+
+    static string ReadBody(HttpListenerContext ctx)
+    {
+        using var sr = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding ?? Encoding.UTF8);
+        return sr.ReadToEnd();
+    }
+
+    // ---- tiny helpers (keep minimal; replace with proper JSON later)
+    static int? ExtractInt(string json, string key)
+    {
+        var s = ExtractStringRaw(json, key);
+        if (s == null) return null;
+        if (int.TryParse(s, out var v)) return v;
+        return null;
+    }
+    static float? ExtractFloat(string json, string key)
+    {
+        var s = ExtractStringRaw(json, key);
+        if (s == null) return null;
+        if (float.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var v)) return v;
+        return null;
+    }
+    static string ExtractString(string json, string key)
+    {
+        // expects "key":"value"
+        var marker = $"\"{key}\"";
+        var i = json.IndexOf(marker, StringComparison.Ordinal);
+        if (i < 0) return null;
+        i = json.IndexOf(':', i);
+        if (i < 0) return null;
+        i++;
+        while (i < json.Length && char.IsWhiteSpace(json[i])) i++;
+        if (i >= json.Length || json[i] != '"') return null;
+        i++;
+        var j = json.IndexOf('"', i);
+        if (j < 0) return null;
+        return json.Substring(i, j - i);
+    }
+    static string ExtractStringRaw(string json, string key)
+    {
+        // expects "key":123 or "key": 1.23
+        var marker = $"\"{key}\"";
+        var i = json.IndexOf(marker, StringComparison.Ordinal);
+        if (i < 0) return null;
+        i = json.IndexOf(':', i);
+        if (i < 0) return null;
+        i++;
+        while (i < json.Length && char.IsWhiteSpace(json[i])) i++;
+        var j = i;
+        while (j < json.Length && ("-+.0123456789".IndexOf(json[j]) >= 0)) j++;
+        if (j == i) return null;
+        return json.Substring(i, j - i);
+    }
+    static string Escape(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return "";
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"");
+    }
+}
