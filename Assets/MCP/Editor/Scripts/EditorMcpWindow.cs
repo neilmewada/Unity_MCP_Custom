@@ -7,6 +7,7 @@ using System.Threading;
 using UnityEditor;
 using UnityEngine;
 
+
 // Automatically restarts the MCP bridge server after every domain reload
 // (i.e. when Unity recompiles scripts), as long as the user didn't manually stop it.
 [InitializeOnLoad]

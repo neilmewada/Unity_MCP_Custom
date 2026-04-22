@@ -189,6 +189,13 @@ class GetComponentsArgs(BaseModel):
 
 class CreateGameObjectArgs(BaseModel):
     name: str = Field("New GameObject", min_length=1)
+    primitiveType: Optional[Literal["Cube", "Sphere", "Plane", "Cylinder", "Capsule", "Quad"]] = Field(
+        None,
+        description=(
+            "Create a primitive mesh object. If omitted, creates an empty GameObject. "
+            "Only primitives automatically have a MeshRenderer, so materialPath requires primitiveType."
+        )
+    )
     parentInstanceId: Optional[int] = None
     position: Optional[Vec3] = None
     rotationMode: Literal["euler", "quaternion"] = "euler"
@@ -196,8 +203,24 @@ class CreateGameObjectArgs(BaseModel):
     quaternion: Optional[Dict[str, float]] = None  # {"x":..,"y":..,"z":..,"w":..}
     scale: Optional[Vec3] = None
     space: Literal["world", "local"] = "world"
+    tag: Optional[str] = Field(None, description="Tag to assign. Must already exist in Project Settings > Tags & Layers.")
+    layer: Optional[int] = Field(None, ge=0, le=31, description="Layer index (0-31).")
+    materialPath: Optional[str] = Field(
+        None,
+        description=(
+            "Asset path of a Material to assign to the primitive's Renderer "
+            "(e.g. 'Assets/Materials/Rock.mat'). Requires primitiveType to be set."
+        )
+    )
+    isActive: bool = Field(True, description="Whether the GameObject is active on creation.")
     selectAfterCreate: bool = False
     undoLabel: str = "MCP Create GameObject"
+
+
+class RenameGameObjectArgs(BaseModel):
+    instanceId: int
+    newName: str = Field(..., min_length=1)
+    undoLabel: str = "MCP Rename GameObject"
 
 
 class DuplicateArgs(BaseModel):
@@ -219,6 +242,11 @@ class AddComponentArgs(BaseModel):
     instanceId: int
     typeName: str = Field(..., min_length=1)
     allowMultiple: bool = True
+    properties: Optional[Dict[str, Any]] = Field(None, description=(
+        "Optionally configure the component immediately after adding it. "
+        "Keys are property/field names (case-insensitive), values use the same "
+        "format as unity_set_component_property's 'properties' dict."
+    ))
     undoLabel: str = "MCP Add Component"
 
 
@@ -239,15 +267,23 @@ class SetComponentPropertyArgs(BaseModel):
         "Component type name, short (e.g. 'Light') or full (e.g. 'UnityEngine.Light'). "
         "Use unity_get_components to find the exact name."
     ))
-    property: str = Field(..., min_length=1, description=(
-        "Property or field name on the component (case-insensitive). "
+    # Single-property mode
+    property: Optional[str] = Field(None, min_length=1, description=(
+        "Property or field name (case-insensitive). Use with 'value' to set a single property. "
         "Examples: 'intensity', 'color', 'range', 'fieldOfView', 'mass', 'enabled'."
     ))
-    value: Any = Field(..., description=(
-        "Value to set. Scalar types: number, bool, string. "
+    value: Optional[Any] = Field(None, description=(
+        "Value for single-property mode. "
+        "Scalar: number, bool, string. "
         "Color: {r, g, b, a} with 0-1 range. "
         "Vector2/3/4: {x, y, z, w}. "
         "Enum: string name (e.g. 'Point') or integer index."
+    ))
+    # Multi-property mode
+    properties: Optional[Dict[str, Any]] = Field(None, description=(
+        "Set multiple properties in one call. Keys are property/field names (case-insensitive). "
+        "Values use the same format as 'value'. Prefer this over repeated single-property calls. "
+        "Returns {applied: [...], errors: [...]} so partial success is reported, not failed."
     ))
     undoLabel: str = "MCP Set Property"
 
@@ -273,6 +309,30 @@ class SetObjectReferenceArgs(BaseModel):
         "Use only as a fallback when instanceId is not available."
     ))
     undoLabel: str = "MCP Set Object Reference"
+
+
+class FindAssetsArgs(BaseModel):
+    type: Optional[str] = Field(None, description=(
+        "Asset type to filter by. Supported: Prefab, Material, Texture2D, AudioClip, "
+        "Scene, Script, Mesh, AnimatorController, AnimationClip, PhysicMaterial, "
+        "ScriptableObject, Sprite, Font. Omit to search all types."
+    ))
+    nameContains: Optional[str] = Field(None, description=(
+        "Case-insensitive substring matched against the filename (without extension). "
+        "Example: 'Rock' matches 'Rock_Large', 'Rock_Small', 'DarkRock'."
+    ))
+    folders: List[str] = Field(["Assets"], description=(
+        "Folders to search in. Narrow this for large projects to avoid hitting the limit. "
+        "Example: ['Assets/Prefabs/Environment', 'Assets/Prefabs/Props']"
+    ))
+    limit: int = Field(100, ge=1, le=500, description=(
+        "Max results to return. If response has truncated=true, narrow your search."
+    ))
+    includeComponents: bool = Field(False, description=(
+        "Prefabs only: include root component names in each result. "
+        "Helps Claude understand what each prefab does (enemy, platform, pickup, etc.). "
+        "Slightly slower due to asset loading."
+    ))
 
 
 class GetComponentSummaryArgs(BaseModel):
@@ -332,14 +392,45 @@ def unity_destroy(args: DestroyArgs) -> Dict[str, Any]:
 @mcp.tool()
 def unity_create_gameobject(args: CreateGameObjectArgs) -> Dict[str, Any]:
     """
-    Create a GameObject (optionally parented) and set its transform.
+    Create a GameObject in one call — primitive or empty, with full transform, tag, layer, material, and active state.
+    This is the primary tool for spawning objects; no follow-up calls are needed for basic setup.
+
+    Examples:
+    - Spawn a red sphere at (0, 1, 0):
+        primitiveType="Sphere", position={x:0,y:1,z:0}, materialPath="Assets/Materials/Red.mat"
+    - Spawn an empty parent object:
+        name="Level", position={x:0,y:0,z:0}
+    - Spawn a platform cube, scaled wide, on the "Ground" layer:
+        primitiveType="Cube", scale={x:5,y:0.2,z:5}, layer=8
+    - Spawn a disabled checkpoint (to enable later):
+        primitiveType="Sphere", tag="Checkpoint", isActive=False
+
+    Returns: { instanceId, name, primitiveType }
     """
     return unity.post("/create_gameobject", json_body=args.model_dump(exclude_none=True))
 
 @mcp.tool()
+def unity_rename_gameobject(args: RenameGameObjectArgs) -> Dict[str, Any]:
+    """
+    Rename a GameObject. Fully undoable.
+    Returns: { instanceId, oldName, newName }
+    """
+    return unity.post("/rename_gameobject", json_body=args.model_dump())
+
+@mcp.tool()
 def unity_add_component(args: AddComponentArgs) -> Dict[str, Any]:
     """
-    Add a component by typeName to a GameObject.
+    Add a component to a GameObject and optionally configure it in one call.
+
+    Examples:
+    - Add a Rigidbody with mass and no gravity:
+        typeName="Rigidbody", properties={"mass": 5.0, "useGravity": False}
+    - Add a Light and set it up fully:
+        typeName="Light", properties={"type": "Spot", "intensity": 3.0, "range": 15.0, "color": {"r":1,"g":0.8,"b":0.4,"a":1}}
+    - Add a plain AudioSource (configure later):
+        typeName="AudioSource"
+
+    Returns: { componentInstanceId, typeName, applied?, errors? }
     """
     return unity.post("/add_component", json_body=args.model_dump(exclude_none=True))
 
@@ -353,23 +444,24 @@ def unity_set_transform(args: SetTransformArgs) -> Dict[str, Any]:
 @mcp.tool()
 def unity_set_component_property(args: SetComponentPropertyArgs) -> Dict[str, Any]:
     """
-    Set any property or public field on a component using reflection.
+    Set one or more properties/fields on a component using reflection.
+
+    Two modes — use 'properties' dict when setting multiple values (preferred):
+
+    Multi-property mode (use this):
+        properties={"intensity": 2.5, "color": {"r":1,"g":0.3,"b":0,"a":1}, "range": 10}
+        → Returns {applied: ["intensity","color","range"], errors: []}
+        → Partial success: valid properties are applied even if one fails
+
+    Single-property mode (for one-off changes):
+        property="intensity", value=2.5
 
     Supported value types:
     - float / int / bool / string
-    - Color  →  {"r": 1.0, "g": 0.5, "b": 0.0, "a": 1.0}   (0-1 range)
-    - Vector2 / Vector3 / Vector4  →  {"x": 0, "y": 1, "z": 0}
-    - Quaternion  →  {"x": 0, "y": 0, "z": 0, "w": 1}
-    - Enum  →  string name ("Point", "Spot") or integer index
-
-    Common examples:
-    - Light intensity:   typeName="Light",  property="intensity", value=2.5
-    - Light color:       typeName="Light",  property="color",     value={"r":1,"g":0.3,"b":0,"a":1}
-    - Light type:        typeName="Light",  property="type",      value="Spot"
-    - Camera FOV:        typeName="Camera", property="fieldOfView", value=75
-    - Rigidbody mass:    typeName="Rigidbody", property="mass",   value=5.0
-    - AudioSource vol:   typeName="AudioSource", property="volume", value=0.8
-    - Any MonoBehaviour public field: typeName="MyScript", property="speed", value=10
+    - Color      → {"r": 1.0, "g": 0.5, "b": 0.0, "a": 1.0}  (0-1 range)
+    - Vector2/3/4 → {"x": 0, "y": 1, "z": 0}
+    - Quaternion  → {"x": 0, "y": 0, "z": 0, "w": 1}
+    - Enum        → string name ("Point", "Spot") or integer index
     """
     return unity.post("/set_component_property", json_body=args.model_dump())
 
@@ -451,6 +543,28 @@ def unity_get_component_summary(args: GetComponentSummaryArgs) -> Dict[str, Any]
     3. unity_set_component_property(...)             → set what needs changing
     """
     return unity.get("/component_summary", params=args.model_dump())
+
+@mcp.tool()
+def unity_find_assets(args: FindAssetsArgs) -> Dict[str, Any]:
+    """
+    Search the project asset database by type, name, and folder.
+    Always call this before unity_instantiate_prefab or unity_set_object_reference
+    to discover the correct asset path.
+
+    Examples:
+    - All prefabs in the environment folder:
+        type="Prefab", folders=["Assets/Prefabs/Environment"]
+    - Find a specific material by name:
+        type="Material", nameContains="Rock"
+    - Find enemy prefabs and see what components they have:
+        type="Prefab", nameContains="Enemy", includeComponents=True
+    - Find audio clips across two folders:
+        type="AudioClip", folders=["Assets/Audio/SFX", "Assets/Audio/Music"]
+
+    If truncated=True in the response, add nameContains or narrow folders to reduce results.
+    Returns: { total, returned, truncated, assets: [{path, name, components?}] }
+    """
+    return unity.post("/find_assets", json_body=args.model_dump(exclude_none=True))
 
 @mcp.tool()
 def unity_screenshot(args: ScreenshotArgs) -> Dict[str, Any]:
