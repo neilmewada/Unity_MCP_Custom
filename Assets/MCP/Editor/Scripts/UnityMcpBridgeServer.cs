@@ -1338,6 +1338,11 @@ public class UnityMcpBridgeServer
                             {
                                 mat.SetFloat(prop.Name, val.Value<float>());
                             }
+                            else if (val.Type == JTokenType.String)
+                            {
+                                var tex = AssetDatabase.LoadAssetAtPath<Texture2D>(val.Value<string>());
+                                if (tex != null) mat.SetTexture(prop.Name, tex);
+                            }
                         }
                     }
 

@@ -366,10 +366,11 @@ class CreateMaterialAssetArgs(BaseModel):
         None,
         description=(
             "Additional shader property overrides keyed by Unity property name.\n"
-            "  Floats:  {'_Metallic': 0.8, '_Smoothness': 0.5}\n"
-            "  Colors:  {'_EmissionColor': {'r':1,'g':0.5,'b':0,'a':1}}\n"
-            "Unknown property names are silently skipped (use unity_get_component_summary "
-            "on a material's renderer to discover valid names)."
+            "  Floats:    {'_Metallic': 0.8, '_Smoothness': 0.5}\n"
+            "  Colors:    {'_EmissionColor': {'r':1,'g':0.5,'b':0,'a':1}}\n"
+            "  Textures:  {'_BaseMap': 'Assets/Textures/Rock_Albedo.png', '_BumpMap': 'Assets/Textures/Rock_Normal.png'}\n"
+            "Use unity_find_assets(type='Texture2D') to discover valid texture paths. "
+            "Unknown property names and missing texture paths are silently skipped."
         )
     )
     overwriteExisting: bool = Field(
