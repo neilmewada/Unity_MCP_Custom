@@ -1445,6 +1445,52 @@ public class UnityMcpBridgeServer
 
                 return;
             }
+
+            // ── POST /reparent ────────────────────────────────────────────────────
+            if (ctx.Request.HttpMethod == "POST" && path == "reparent")
+            {
+                JObject jbody;
+                try { jbody = JObject.Parse(ReadBody(ctx)); }
+                catch { Reply(ctx, 400, ErrJson("invalid JSON body")); return; }
+
+                int? instanceId = jbody["instanceId"]?.Value<int?>();
+                if (!instanceId.HasValue) { Reply(ctx, 400, ErrJson("missing instanceId")); return; }
+
+                int? newParentInstanceId = jbody["newParentInstanceId"]?.Value<int?>();
+                bool worldPositionStays  = jbody["worldPositionStays"]?.Value<bool>() ?? true;
+
+                var undoLabel = jbody["undoLabel"]?.Value<string>();
+                if (string.IsNullOrWhiteSpace(undoLabel)) undoLabel = "MCP Reparent";
+
+                EnqueueUnityAction(ctx, () =>
+                {
+                    var obj = EditorUtility.InstanceIDToObject(instanceId.Value);
+                    GameObject go = obj as GameObject;
+                    if (go == null && obj is Component c) go = c.gameObject;
+                    if (go == null) { Reply(ctx, 404, ErrJson("GameObject not found")); return; }
+
+                    Transform newParent = null;
+                    if (newParentInstanceId.HasValue)
+                    {
+                        var parentObj = EditorUtility.InstanceIDToObject(newParentInstanceId.Value);
+                        GameObject parentGo = parentObj as GameObject;
+                        if (parentGo == null && parentObj is Component pc) parentGo = pc.gameObject;
+                        if (parentGo == null) { Reply(ctx, 404, ErrJson("newParentInstanceId not found")); return; }
+                        newParent = parentGo.transform;
+                    }
+
+                    Undo.SetTransformParent(go.transform, newParent, worldPositionStays, undoLabel);
+
+                    Reply(ctx, 200, new JObject
+                    {
+                        ["instanceId"] = go.GetInstanceID(),
+                        ["name"]       = go.name,
+                        ["newParent"]  = newParent != null ? (JToken)new JValue(newParent.name) : JValue.CreateNull()
+                    }.ToString(Formatting.None));
+                });
+
+                return;
+            }
         }
         catch (Exception e)
         {

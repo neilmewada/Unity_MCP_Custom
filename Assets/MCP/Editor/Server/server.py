@@ -379,6 +379,13 @@ class CreateMaterialAssetArgs(BaseModel):
     )
 
 
+class ReparentArgs(BaseModel):
+    instanceId: int
+    newParentInstanceId: Optional[int] = Field(None, description="InstanceId of the new parent. Omit to move to scene root.")
+    worldPositionStays: bool = Field(True, description="If True, world position is preserved after reparenting.")
+    undoLabel: str = "MCP Reparent"
+
+
 class InstantiatePrefabArgs(BaseModel):
     assetPath: str = Field(..., description=(
         "Project-relative path to the prefab asset, e.g. 'Assets/Prefabs/Enemy.prefab'. "
@@ -679,6 +686,22 @@ def unity_create_material_asset(args: CreateMaterialAssetArgs) -> Dict[str, Any]
     Returns: { ok, path, shaderName }
     """
     return unity.post("/create_material_asset", json_body=args.model_dump(exclude_none=True))
+
+@mcp.tool()
+def unity_reparent(args: ReparentArgs) -> Dict[str, Any]:
+    """
+    Move a GameObject to a different parent in the hierarchy. Fully undoable.
+    Omit newParentInstanceId to move the object to the scene root.
+
+    Examples:
+    - Group scattered trees under an Environment parent:
+        instanceId=<tree_id>, newParentInstanceId=<environment_id>
+    - Move object to scene root:
+        instanceId=<object_id>  (no newParentInstanceId)
+
+    Returns: { instanceId, name, newParent }
+    """
+    return unity.post("/reparent", json_body=args.model_dump(exclude_none=True))
 
 @mcp.tool()
 def unity_instantiate_prefab(args: InstantiatePrefabArgs) -> Dict[str, Any]:
