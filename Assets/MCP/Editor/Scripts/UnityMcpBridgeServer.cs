@@ -1491,6 +1491,60 @@ public class UnityMcpBridgeServer
 
                 return;
             }
+
+            // ── GET /transform_and_bounds ─────────────────────────────────────────
+            if (ctx.Request.HttpMethod == "GET" && path == "transform_and_bounds")
+            {
+                var qs = ctx.Request.QueryString;
+                int? instanceId = int.TryParse(qs["instanceId"], out var idVal) ? (int?)idVal : null;
+                if (!instanceId.HasValue) { Reply(ctx, 400, ErrJson("missing instanceId")); return; }
+
+                EnqueueUnityAction(ctx, () =>
+                {
+                    var obj = EditorUtility.InstanceIDToObject(instanceId.Value);
+                    GameObject go = obj as GameObject;
+                    if (go == null && obj is Component c) go = c.gameObject;
+                    if (go == null) { Reply(ctx, 404, ErrJson("GameObject not found")); return; }
+
+                    var tr = go.transform;
+                    var transformNode = new JObject
+                    {
+                        ["position"] = new JObject { ["x"] = tr.position.x,    ["y"] = tr.position.y,    ["z"] = tr.position.z    },
+                        ["rotation"] = new JObject { ["x"] = tr.eulerAngles.x, ["y"] = tr.eulerAngles.y, ["z"] = tr.eulerAngles.z },
+                        ["scale"]    = new JObject { ["x"] = tr.lossyScale.x,  ["y"] = tr.lossyScale.y,  ["z"] = tr.lossyScale.z  }
+                    };
+
+                    JToken boundsNode = JValue.CreateNull();
+
+                    var renderers = go.GetComponentsInChildren<Renderer>(true);
+                    if (renderers.Length > 0)
+                    {
+                        var b = renderers[0].bounds;
+                        for (int i = 1; i < renderers.Length; i++) b.Encapsulate(renderers[i].bounds);
+                        boundsNode = BoundsToJson(b);
+                    }
+                    else
+                    {
+                        var colliders = go.GetComponentsInChildren<Collider>(true);
+                        if (colliders.Length > 0)
+                        {
+                            var b = colliders[0].bounds;
+                            for (int i = 1; i < colliders.Length; i++) b.Encapsulate(colliders[i].bounds);
+                            boundsNode = BoundsToJson(b);
+                        }
+                    }
+
+                    Reply(ctx, 200, new JObject
+                    {
+                        ["instanceId"] = go.GetInstanceID(),
+                        ["name"]       = go.name,
+                        ["transform"]  = transformNode,
+                        ["bounds"]     = boundsNode
+                    }.ToString(Formatting.None));
+                });
+
+                return;
+            }
         }
         catch (Exception e)
         {
@@ -1537,6 +1591,14 @@ public class UnityMcpBridgeServer
 
     static string ErrJson(string message) =>
         new JObject { ["error"] = message }.ToString(Formatting.None);
+
+    static JObject BoundsToJson(Bounds b) => new JObject
+    {
+        ["center"] = new JObject { ["x"] = b.center.x, ["y"] = b.center.y, ["z"] = b.center.z },
+        ["size"]   = new JObject { ["x"] = b.size.x,   ["y"] = b.size.y,   ["z"] = b.size.z   },
+        ["min"]    = new JObject { ["x"] = b.min.x,    ["y"] = b.min.y,    ["z"] = b.min.z    },
+        ["max"]    = new JObject { ["x"] = b.max.x,    ["y"] = b.max.y,    ["z"] = b.max.z    }
+    };
 
     static Type ResolveType(string fullName)
     {

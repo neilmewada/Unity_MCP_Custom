@@ -379,6 +379,10 @@ class CreateMaterialAssetArgs(BaseModel):
     )
 
 
+class GetTransformAndBoundsArgs(BaseModel):
+    instanceId: int
+
+
 class ReparentArgs(BaseModel):
     instanceId: int
     newParentInstanceId: Optional[int] = Field(None, description="InstanceId of the new parent. Omit to move to scene root.")
@@ -686,6 +690,32 @@ def unity_create_material_asset(args: CreateMaterialAssetArgs) -> Dict[str, Any]
     Returns: { ok, path, shaderName }
     """
     return unity.post("/create_material_asset", json_body=args.model_dump(exclude_none=True))
+
+@mcp.tool()
+def unity_get_transform_and_bounds(args: GetTransformAndBoundsArgs) -> Dict[str, Any]:
+    """
+    Get world-space transform and AABB bounds for a GameObject.
+    This is the primary tool for spatial reasoning in level design.
+
+    All values are world-space:
+    - position: transform.position
+    - rotation: transform.eulerAngles
+    - scale:    transform.lossyScale (accounts for parent scaling)
+
+    Bounds encapsulates all child Renderers (falls back to Colliders, null if no geometry):
+    - center: world-space center of the object's geometry
+    - size:   world-space width/height/depth
+    - min/max: world-space corners — use these directly for placement math
+
+    Common placement patterns:
+    - Stack B on top of A:   B.position.y = A.bounds.max.y + (B.bounds.size.y / 2)
+    - Gap between A and B:   B.bounds.min.x - A.bounds.max.x
+    - Check overlap:         A.bounds.max.x > B.bounds.min.x (and other axes)
+    - Center B over A:       B.position.x = A.bounds.center.x
+
+    Returns: { instanceId, name, transform: {position, rotation, scale}, bounds: {center, size, min, max} | null }
+    """
+    return unity.get("/transform_and_bounds", params=args.model_dump())
 
 @mcp.tool()
 def unity_reparent(args: ReparentArgs) -> Dict[str, Any]:
