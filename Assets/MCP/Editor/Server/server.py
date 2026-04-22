@@ -343,6 +343,58 @@ class GetComponentSummaryArgs(BaseModel):
     ))
 
 
+class CreateMaterialAssetArgs(BaseModel):
+    path: str = Field(..., description=(
+        "Asset path to save the material, e.g. 'Assets/Materials/Rock.mat'. "
+        "Must start with 'Assets/' and end with '.mat'. "
+        "Missing parent folders are created automatically."
+    ))
+    shaderName: str = Field(
+        "Universal Render Pipeline/Lit",
+        description=(
+            "Shader to use. Common options:\n"
+            "  URP:      'Universal Render Pipeline/Lit', 'Universal Render Pipeline/Unlit', "
+            "'Universal Render Pipeline/Simple Lit'\n"
+            "  Built-in: 'Standard', 'Unlit/Color', 'Unlit/Texture'"
+        )
+    )
+    color: Optional[Dict[str, float]] = Field(
+        None,
+        description="Base color shortcut: {r, g, b, a} in 0-1 range. Sets _BaseColor (URP) or _Color (Standard)."
+    )
+    properties: Optional[Dict[str, Any]] = Field(
+        None,
+        description=(
+            "Additional shader property overrides keyed by Unity property name.\n"
+            "  Floats:  {'_Metallic': 0.8, '_Smoothness': 0.5}\n"
+            "  Colors:  {'_EmissionColor': {'r':1,'g':0.5,'b':0,'a':1}}\n"
+            "Unknown property names are silently skipped (use unity_get_component_summary "
+            "on a material's renderer to discover valid names)."
+        )
+    )
+    overwriteExisting: bool = Field(
+        False,
+        description="If true, update the material if it already exists at path. If false, returns a 409 error when the asset exists."
+    )
+
+
+class InstantiatePrefabArgs(BaseModel):
+    assetPath: str = Field(..., description=(
+        "Project-relative path to the prefab asset, e.g. 'Assets/Prefabs/Enemy.prefab'. "
+        "Use unity_find_assets(type='Prefab') to discover valid paths."
+    ))
+    parentInstanceId: Optional[int] = Field(None, description="InstanceId of parent GameObject. Omit to place at scene root.")
+    position: Optional[Vec3] = None
+    rotationMode: Literal["euler", "quaternion"] = "euler"
+    rotation: Optional[Vec3] = None
+    quaternion: Optional[Dict[str, float]] = None
+    scale: Optional[Vec3] = None
+    space: Literal["world", "local"] = "world"
+    worldPositionStays: bool = Field(True, description="If True, world position is preserved when reparenting.")
+    selectAfterCreate: bool = False
+    undoLabel: str = "MCP Instantiate Prefab"
+
+
 class ScreenshotArgs(BaseModel):
     view: Literal["scene", "game"] = Field("scene", description=(
         "'scene' captures the Scene View camera (what the designer sees). "
@@ -589,6 +641,69 @@ def unity_screenshot(args: ScreenshotArgs) -> Dict[str, Any]:
     """
     result = unity.post("/screenshot", json_body=args.model_dump())
     return result
+
+@mcp.tool()
+def unity_create_material_asset(args: CreateMaterialAssetArgs) -> Dict[str, Any]:
+    """
+    Create a new Material asset and save it to the project. Missing parent folders
+    are created automatically. The material is immediately available for assignment
+    via unity_set_object_reference.
+
+    Examples:
+    - Solid red URP material:
+        path="Assets/Materials/Red.mat",
+        color={"r":1,"g":0,"b":0,"a":1}
+    - Polished metal:
+        path="Assets/Materials/Metal.mat",
+        properties={"_Metallic": 1.0, "_Smoothness": 0.9}
+    - Emissive glow (set HDR color values > 1 for bloom):
+        path="Assets/Materials/Glow.mat",
+        color={"r":0,"g":1,"b":0.5,"a":1},
+        properties={"_EmissionColor": {"r":0,"g":3,"b":1.5,"a":1}}
+    - Unlit flat color:
+        path="Assets/Materials/Sky.mat",
+        shaderName="Universal Render Pipeline/Unlit",
+        color={"r":0.5,"g":0.8,"b":1,"a":1}
+    - Update an existing material's color without recreating it:
+        path="Assets/Materials/Rock.mat",
+        color={"r":0.4,"g":0.3,"b":0.2,"a":1},
+        overwriteExisting=True
+
+    Typical workflow:
+    1. unity_create_material_asset(path, color, properties) → creates the .mat file
+    2. unity_set_object_reference(instanceId, typeName="MeshRenderer",
+                                  field="sharedMaterial",
+                                  targetAssetPath=path)  → assigns it to an object
+
+    Returns: { ok, path, shaderName }
+    """
+    return unity.post("/create_material_asset", json_body=args.model_dump(exclude_none=True))
+
+@mcp.tool()
+def unity_instantiate_prefab(args: InstantiatePrefabArgs) -> Dict[str, Any]:
+    """
+    Instantiate a prefab into the active scene, preserving its prefab connection.
+    Use unity_find_assets(type='Prefab') first to get the asset path.
+
+    Unlike unity_create_gameobject, this preserves the prefab link so future
+    prefab edits propagate to all instances automatically.
+
+    Examples:
+    - Place an enemy at a specific position:
+        assetPath="Assets/Prefabs/Enemy.prefab", position={x:0,y:0,z:5}
+    - Spawn a UI panel under a Canvas parent:
+        assetPath="Assets/Prefabs/UI/HealthBar.prefab", parentInstanceId=<canvas id>
+    - Place a rock with custom scale:
+        assetPath="Assets/Prefabs/Props/Rock.prefab", position={x:3,y:0,z:1}, scale={x:2,y:2,z:2}
+
+    Typical workflow:
+    1. unity_find_assets(type="Prefab", nameContains="Enemy") → get assetPath
+    2. unity_instantiate_prefab(assetPath=..., position=...)  → spawn it, get instanceId
+    3. unity_set_component_property(instanceId, ...)          → configure components
+
+    Returns: { instanceId, name, assetPath }
+    """
+    return unity.post("/instantiate_prefab", json_body=args.model_dump(exclude_none=True))
 
 if __name__ == "__main__":
     # Minimal: expose MCP over streamable HTTP (good for Inspector and most clients).
