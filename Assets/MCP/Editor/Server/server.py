@@ -325,13 +325,25 @@ class FindAssetsArgs(BaseModel):
         "Folders to search in. Narrow this for large projects to avoid hitting the limit. "
         "Example: ['Assets/Prefabs/Environment', 'Assets/Prefabs/Props']"
     ))
-    limit: int = Field(100, ge=1, le=500, description=(
-        "Max results to return. If response has truncated=true, narrow your search."
+    limit: int = Field(25, ge=1, le=500, description=(
+        "Max results to return. Default is 25 — raise only if you need more. "
+        "If response has truncated=true, narrow with nameContains or a specific folder instead."
     ))
     includeComponents: bool = Field(False, description=(
         "Prefabs only: include root component names in each result. "
         "Helps Claude understand what each prefab does (enemy, platform, pickup, etc.). "
         "Slightly slower due to asset loading."
+    ))
+    pathsOnly: bool = Field(False, description=(
+        "If true, returns a flat array of path strings instead of objects. "
+        "Use this when browsing a folder to see what's available — much more token-efficient. "
+        "Example response: ['Assets/Prefabs/Tree.prefab', 'Assets/Prefabs/Rock.prefab']"
+    ))
+    includeSize: bool = Field(False, description=(
+        "Prefabs only: include local-space bounds in each result. "
+        "Use this when you need to tile or place prefabs precisely — bounds tells you "
+        "the exact footprint (center, size, min, max) so you can calculate positions "
+        "before instantiating anything. Slightly slower due to asset loading."
     ))
 
 
@@ -377,6 +389,40 @@ class CreateMaterialAssetArgs(BaseModel):
         False,
         description="If true, update the material if it already exists at path. If false, returns a 409 error when the asset exists."
     )
+
+
+class SetEnvironmentArgs(BaseModel):
+    skyboxPath: Optional[str] = Field(None, description="Asset path to a skybox Material, e.g. 'Assets/Materials/NightSky.mat'.")
+    ambientMode: Optional[Literal["Skybox", "Trilight", "Flat"]] = Field(None, description=(
+        "Skybox: ambient derived from skybox. "
+        "Trilight: separate sky/equator/ground colors. "
+        "Flat: single solid ambient color."
+    ))
+    ambientIntensity: Optional[float] = Field(None, description="Ambient light intensity multiplier.")
+    ambientColor: Optional[Dict[str, float]] = Field(None, description="Flat ambient color {r,g,b,a}. Used when ambientMode=Flat.")
+    ambientSkyColor: Optional[Dict[str, float]] = Field(None, description="Sky color {r,g,b,a}. Used when ambientMode=Trilight.")
+    ambientEquatorColor: Optional[Dict[str, float]] = Field(None, description="Equator color {r,g,b,a}. Used when ambientMode=Trilight.")
+    ambientGroundColor: Optional[Dict[str, float]] = Field(None, description="Ground color {r,g,b,a}. Used when ambientMode=Trilight.")
+    fogEnabled: Optional[bool] = None
+    fogColor: Optional[Dict[str, float]] = Field(None, description="Fog color {r,g,b,a}.")
+    fogMode: Optional[Literal["Linear", "Exponential", "ExponentialSquared"]] = None
+    fogDensity: Optional[float] = Field(None, description="Fog density. Used for Exponential and ExponentialSquared modes.")
+    fogStartDistance: Optional[float] = Field(None, description="Fog start distance. Used for Linear mode.")
+    fogEndDistance: Optional[float] = Field(None, description="Fog end distance. Used for Linear mode.")
+
+
+class BatchInstanceItem(BaseModel):
+    assetPath: str = Field(..., description="Project-relative path to the prefab, e.g. 'Assets/Prefabs/Tile.prefab'.")
+    position: Optional[Vec3] = None
+    rotation: Optional[Vec3] = None
+    scale: Optional[Vec3] = None
+    parentInstanceId: Optional[int] = Field(None, description="Overrides global parentInstanceId for this instance only.")
+
+
+class BatchInstantiateArgs(BaseModel):
+    instances: List[BatchInstanceItem] = Field(..., min_length=1)
+    parentInstanceId: Optional[int] = Field(None, description="Global parent for all instances. Per-instance parentInstanceId overrides this.")
+    undoLabel: str = "MCP Batch Instantiate"
 
 
 class GetTransformAndBoundsArgs(BaseModel):
@@ -625,8 +671,11 @@ def unity_find_assets(args: FindAssetsArgs) -> Dict[str, Any]:
     - Find audio clips across two folders:
         type="AudioClip", folders=["Assets/Audio/SFX", "Assets/Audio/Music"]
 
-    If truncated=True in the response, add nameContains or narrow folders to reduce results.
-    Returns: { total, returned, truncated, assets: [{path, name, components?}] }
+    Always search narrowly first — use nameContains or a specific subfolder before broadening.
+    If you get more than 20 results, your search is too broad; add nameContains to filter further.
+    Use pathsOnly=True when browsing to see what's available — saves significant tokens.
+    If truncated=True, narrow your search rather than raising the limit.
+    Returns: { total, returned, truncated, assets: [{path, name, components?}] } or [path, ...] if pathsOnly=True.
     """
     return unity.post("/find_assets", json_body=args.model_dump(exclude_none=True))
 
@@ -690,6 +739,60 @@ def unity_create_material_asset(args: CreateMaterialAssetArgs) -> Dict[str, Any]
     Returns: { ok, path, shaderName }
     """
     return unity.post("/create_material_asset", json_body=args.model_dump(exclude_none=True))
+
+@mcp.tool()
+def unity_set_environment(args: SetEnvironmentArgs) -> Dict[str, Any]:
+    """
+    Set scene environment and fog settings in one call. All fields are optional —
+    only provided fields are applied.
+
+    Ambient modes:
+    - Skybox:   ambient light derived from the skybox (default, most realistic outdoors)
+    - Trilight: separate sky/equator/ground colors (good for stylized outdoor scenes)
+    - Flat:     single solid ambient color (good for indoor or horror scenes)
+
+    Fog modes:
+    - Exponential:        gradual density increase, good for natural outdoor fog
+    - ExponentialSquared: faster falloff, denser feel
+    - Linear:             precise control via fogStartDistance/fogEndDistance
+
+    Examples:
+    - Night scene with dark ambient and fog:
+        ambientMode="Flat", ambientColor={r:0.02,g:0.02,b:0.05,a:1},
+        fogEnabled=True, fogColor={r:0,g:0,b:0.02,a:1}, fogMode="Exponential", fogDensity=0.03
+    - Bright outdoor scene:
+        skyboxPath="Assets/Materials/DaySky.mat", ambientMode="Skybox", ambientIntensity=1.2
+    - Stylized trilight:
+        ambientMode="Trilight",
+        ambientSkyColor={r:0.5,g:0.7,b:1,a:1},
+        ambientEquatorColor={r:0.3,g:0.3,b:0.3,a:1},
+        ambientGroundColor={r:0.1,g:0.08,b:0.05,a:1}
+
+    Returns: { ok, applied: [...field names changed...] }
+    """
+    return unity.post("/set_environment", json_body=args.model_dump(exclude_none=True))
+
+@mcp.tool()
+def unity_batch_instantiate(args: BatchInstantiateArgs) -> Dict[str, Any]:
+    """
+    Instantiate multiple prefabs in a single call. Use this instead of repeated
+    unity_instantiate_prefab calls — far more efficient for tiling, path laying,
+    or any placement of multiple objects.
+
+    Each instance returns its bounds immediately so you can reason about the
+    result spatially without follow-up calls.
+
+    Typical tiling workflow:
+    1. unity_find_assets(type="Prefab", includeSize=True) → know bounds before placing
+    2. Plan all positions from bounds.size in one pass
+    3. unity_batch_instantiate([...])                     → place everything at once
+
+    Error handling: per-instance failures are recorded in 'errors' with their index.
+    Valid instances are still spawned. One Ctrl+Z undoes the entire batch.
+
+    Returns: { succeeded, failed, instances: [{index, instanceId, name, bounds}], errors: [{index, error}] }
+    """
+    return unity.post("/batch_instantiate", json_body=args.model_dump(exclude_none=True))
 
 @mcp.tool()
 def unity_get_transform_and_bounds(args: GetTransformAndBoundsArgs) -> Dict[str, Any]:

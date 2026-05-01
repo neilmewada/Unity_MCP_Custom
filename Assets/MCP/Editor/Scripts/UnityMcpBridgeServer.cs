@@ -1042,11 +1042,13 @@ public class UnityMcpBridgeServer
                 }
                 if (folders.Count == 0) folders.Add("Assets");
 
-                int limit = jbody["limit"]?.Value<int?>() ?? 100;
+                int limit = jbody["limit"]?.Value<int?>() ?? 25;
                 limit = Mathf.Clamp(limit, 1, 500);
 
                 bool includeComponents = jbody["includeComponents"]?.Value<bool>() ?? false;
-                bool isPrefabType = string.Equals(typeStr, "Prefab", StringComparison.OrdinalIgnoreCase);
+                bool pathsOnly         = jbody["pathsOnly"]?.Value<bool>() ?? false;
+                bool includeSize       = jbody["includeSize"]?.Value<bool>() ?? false;
+                bool isPrefabType      = string.Equals(typeStr, "Prefab", StringComparison.OrdinalIgnoreCase);
 
                 var filterParts = new List<string>();
                 if (!string.IsNullOrWhiteSpace(typeStr)) filterParts.Add($"t:{MapAssetTypeName(typeStr)}");
@@ -1093,28 +1095,63 @@ public class UnityMcpBridgeServer
                     for (int i = 0; i < returned; i++)
                     {
                         var (n, assetPath) = entries[i];
-                        var entry = new JObject
-                        {
-                            ["path"] = assetPath,
-                            ["name"] = n
-                        };
 
-                        if (includeComponents && isPrefabType)
+                        if (pathsOnly)
                         {
-                            var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(assetPath);
-                            if (prefab != null)
-                            {
-                                var compNames = new JArray();
-                                foreach (var comp in prefab.GetComponents<Component>())
-                                {
-                                    if (comp == null || comp is Transform) continue;
-                                    compNames.Add(comp.GetType().Name);
-                                }
-                                entry["components"] = compNames;
-                            }
+                            assets.Add(assetPath);
                         }
+                        else
+                        {
+                            var entry = new JObject
+                            {
+                                ["path"] = assetPath,
+                                ["name"] = n
+                            };
 
-                        assets.Add(entry);
+                            if (includeComponents && isPrefabType)
+                            {
+                                var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(assetPath);
+                                if (prefab != null)
+                                {
+                                    var compNames = new JArray();
+                                    foreach (var comp in prefab.GetComponents<Component>())
+                                    {
+                                        if (comp == null || comp is Transform) continue;
+                                        compNames.Add(comp.GetType().Name);
+                                    }
+                                    entry["components"] = compNames;
+                                }
+                            }
+
+                            if (includeSize)
+                            {
+                                var goAsset = AssetDatabase.LoadAssetAtPath<GameObject>(assetPath);
+                                if (goAsset != null)
+                                {
+                                    var temp = (GameObject)UnityEngine.Object.Instantiate(goAsset);
+                                    temp.hideFlags = HideFlags.HideAndDontSave;
+                                    temp.transform.position   = Vector3.zero;
+                                    temp.transform.rotation   = Quaternion.identity;
+                                    temp.transform.localScale = Vector3.one;
+                                    try
+                                    {
+                                        var renderers = temp.GetComponentsInChildren<Renderer>(true);
+                                        if (renderers.Length > 0)
+                                        {
+                                            var b = renderers[0].bounds;
+                                            for (int j = 1; j < renderers.Length; j++) b.Encapsulate(renderers[j].bounds);
+                                            entry["bounds"] = BoundsToJson(b);
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        UnityEngine.Object.DestroyImmediate(temp);
+                                    }
+                                }
+                            }
+
+                            assets.Add(entry);
+                        }
                     }
 
                     Reply(ctx, 200, new JObject
@@ -1545,6 +1582,237 @@ public class UnityMcpBridgeServer
 
                 return;
             }
+
+            // ── POST /batch_instantiate ───────────────────────────────────────────
+            if (ctx.Request.HttpMethod == "POST" && path == "batch_instantiate")
+            {
+                JObject jbody;
+                try { jbody = JObject.Parse(ReadBody(ctx)); }
+                catch { Reply(ctx, 400, ErrJson("invalid JSON body")); return; }
+
+                var instancesToken = jbody["instances"] as JArray;
+                if (instancesToken == null || instancesToken.Count == 0)
+                { Reply(ctx, 400, ErrJson("missing or empty 'instances' array")); return; }
+
+                int? globalParentId = jbody["parentInstanceId"]?.Value<int?>();
+
+                var undoLabel = jbody["undoLabel"]?.Value<string>();
+                if (string.IsNullOrWhiteSpace(undoLabel)) undoLabel = "MCP Batch Instantiate";
+
+                EnqueueUnityAction(ctx, () =>
+                {
+                    // Resolve global parent once
+                    GameObject globalParentGo = null;
+                    if (globalParentId.HasValue)
+                    {
+                        var parentObj = EditorUtility.InstanceIDToObject(globalParentId.Value);
+                        globalParentGo = parentObj as GameObject;
+                        if (globalParentGo == null && parentObj is Component gpc) globalParentGo = gpc.gameObject;
+                        if (globalParentGo == null) { Reply(ctx, 404, ErrJson("parentInstanceId not found")); return; }
+                    }
+
+                    Undo.SetCurrentGroupName(undoLabel);
+                    int undoGroup = Undo.GetCurrentGroup();
+
+                    int succeeded = 0, failed = 0;
+                    var results = new JArray();
+                    var errors  = new JArray();
+
+                    for (int i = 0; i < instancesToken.Count; i++)
+                    {
+                        var item = instancesToken[i] as JObject;
+                        if (item == null)
+                        { errors.Add(new JObject { ["index"] = i, ["error"] = "invalid entry" }); failed++; continue; }
+
+                        var assetPath = item["assetPath"]?.Value<string>();
+                        if (string.IsNullOrWhiteSpace(assetPath))
+                        { errors.Add(new JObject { ["index"] = i, ["error"] = "missing assetPath" }); failed++; continue; }
+
+                        var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(assetPath);
+                        if (prefab == null)
+                        { errors.Add(new JObject { ["index"] = i, ["error"] = $"prefab not found at '{assetPath}'" }); failed++; continue; }
+
+                        // Per-instance parent overrides global
+                        GameObject parentGo = globalParentGo;
+                        int? perParentId = item["parentInstanceId"]?.Value<int?>();
+                        if (perParentId.HasValue)
+                        {
+                            var pObj = EditorUtility.InstanceIDToObject(perParentId.Value);
+                            parentGo = pObj as GameObject;
+                            if (parentGo == null && pObj is Component ipc) parentGo = ipc.gameObject;
+                            if (parentGo == null)
+                            { errors.Add(new JObject { ["index"] = i, ["error"] = $"parentInstanceId {perParentId.Value} not found" }); failed++; continue; }
+                        }
+
+                        var go = (GameObject)PrefabUtility.InstantiatePrefab(prefab, parentGo != null ? parentGo.transform : null);
+                        if (go == null)
+                        { errors.Add(new JObject { ["index"] = i, ["error"] = "InstantiatePrefab returned null" }); failed++; continue; }
+
+                        Undo.RegisterCreatedObjectUndo(go, undoLabel);
+
+                        bool hasPos = TryParseVec3(item["position"] as JObject, out var pos);
+                        bool hasRot = TryParseVec3(item["rotation"] as JObject, out var rot);
+                        bool hasSca = TryParseVec3(item["scale"]    as JObject, out var sca);
+
+                        if (hasPos) go.transform.position   = pos;
+                        if (hasRot) go.transform.rotation   = Quaternion.Euler(rot);
+                        if (hasSca) go.transform.localScale = sca;
+
+                        // Bounds — renderers first, fall back to colliders
+                        JToken boundsNode = JValue.CreateNull();
+                        var renderers = go.GetComponentsInChildren<Renderer>(true);
+                        if (renderers.Length > 0)
+                        {
+                            var b = renderers[0].bounds;
+                            for (int j = 1; j < renderers.Length; j++) b.Encapsulate(renderers[j].bounds);
+                            boundsNode = BoundsToJson(b);
+                        }
+                        else
+                        {
+                            var colliders = go.GetComponentsInChildren<Collider>(true);
+                            if (colliders.Length > 0)
+                            {
+                                var b = colliders[0].bounds;
+                                for (int j = 1; j < colliders.Length; j++) b.Encapsulate(colliders[j].bounds);
+                                boundsNode = BoundsToJson(b);
+                            }
+                        }
+
+                        results.Add(new JObject
+                        {
+                            ["index"]      = i,
+                            ["instanceId"] = go.GetInstanceID(),
+                            ["name"]       = go.name,
+                            ["bounds"]     = boundsNode
+                        });
+                        succeeded++;
+                    }
+
+                    Undo.CollapseUndoOperations(undoGroup);
+
+                    Reply(ctx, 200, new JObject
+                    {
+                        ["succeeded"] = succeeded,
+                        ["failed"]    = failed,
+                        ["instances"] = results,
+                        ["errors"]    = errors
+                    }.ToString(Formatting.None));
+                });
+
+                return;
+            }
+
+            // ── POST /set_environment ─────────────────────────────────────────────
+            if (ctx.Request.HttpMethod == "POST" && path == "set_environment")
+            {
+                JObject jbody;
+                try { jbody = JObject.Parse(ReadBody(ctx)); }
+                catch { Reply(ctx, 400, ErrJson("invalid JSON body")); return; }
+
+                EnqueueUnityAction(ctx, () =>
+                {
+                    var applied = new JArray();
+
+                    // Skybox material
+                    var skyboxPath = jbody["skyboxPath"]?.Value<string>();
+                    if (!string.IsNullOrWhiteSpace(skyboxPath))
+                    {
+                        var mat = AssetDatabase.LoadAssetAtPath<Material>(skyboxPath);
+                        if (mat == null) { Reply(ctx, 404, ErrJson($"skybox material not found at '{skyboxPath}'")); return; }
+                        RenderSettings.skybox = mat;
+                        applied.Add("skybox");
+                    }
+
+                    // Ambient mode
+                    var ambientModeStr = jbody["ambientMode"]?.Value<string>();
+                    if (!string.IsNullOrWhiteSpace(ambientModeStr))
+                    {
+                        if (!Enum.TryParse<UnityEngine.Rendering.AmbientMode>(ambientModeStr, ignoreCase: true, out var ambientMode))
+                        { Reply(ctx, 400, ErrJson($"unknown ambientMode '{ambientModeStr}'. Valid: Skybox, Trilight, Flat")); return; }
+                        RenderSettings.ambientMode = ambientMode;
+                        applied.Add("ambientMode");
+                    }
+
+                    // Ambient intensity
+                    var ambientIntensity = jbody["ambientIntensity"]?.Value<float?>();
+                    if (ambientIntensity.HasValue)
+                    {
+                        RenderSettings.ambientIntensity = ambientIntensity.Value;
+                        applied.Add("ambientIntensity");
+                    }
+
+                    // Flat ambient color
+                    if (jbody["ambientColor"] is JObject ambColorObj)
+                    {
+                        RenderSettings.ambientLight = ParseColor(ambColorObj);
+                        applied.Add("ambientColor");
+                    }
+
+                    // Trilight colors
+                    if (jbody["ambientSkyColor"] is JObject skyColorObj)
+                    {
+                        RenderSettings.ambientSkyColor = ParseColor(skyColorObj);
+                        applied.Add("ambientSkyColor");
+                    }
+                    if (jbody["ambientEquatorColor"] is JObject equColorObj)
+                    {
+                        RenderSettings.ambientEquatorColor = ParseColor(equColorObj);
+                        applied.Add("ambientEquatorColor");
+                    }
+                    if (jbody["ambientGroundColor"] is JObject gndColorObj)
+                    {
+                        RenderSettings.ambientGroundColor = ParseColor(gndColorObj);
+                        applied.Add("ambientGroundColor");
+                    }
+
+                    // Fog
+                    var fogEnabled = jbody["fogEnabled"]?.Value<bool?>();
+                    if (fogEnabled.HasValue)
+                    {
+                        RenderSettings.fog = fogEnabled.Value;
+                        applied.Add("fogEnabled");
+                    }
+                    if (jbody["fogColor"] is JObject fogColorObj)
+                    {
+                        RenderSettings.fogColor = ParseColor(fogColorObj);
+                        applied.Add("fogColor");
+                    }
+                    var fogModeStr = jbody["fogMode"]?.Value<string>();
+                    if (!string.IsNullOrWhiteSpace(fogModeStr))
+                    {
+                        if (!Enum.TryParse<FogMode>(fogModeStr, ignoreCase: true, out var fogMode))
+                        { Reply(ctx, 400, ErrJson($"unknown fogMode '{fogModeStr}'. Valid: Linear, Exponential, ExponentialSquared")); return; }
+                        RenderSettings.fogMode = fogMode;
+                        applied.Add("fogMode");
+                    }
+                    var fogDensity = jbody["fogDensity"]?.Value<float?>();
+                    if (fogDensity.HasValue)
+                    {
+                        RenderSettings.fogDensity = fogDensity.Value;
+                        applied.Add("fogDensity");
+                    }
+                    var fogStart = jbody["fogStartDistance"]?.Value<float?>();
+                    if (fogStart.HasValue)
+                    {
+                        RenderSettings.fogStartDistance = fogStart.Value;
+                        applied.Add("fogStartDistance");
+                    }
+                    var fogEnd = jbody["fogEndDistance"]?.Value<float?>();
+                    if (fogEnd.HasValue)
+                    {
+                        RenderSettings.fogEndDistance = fogEnd.Value;
+                        applied.Add("fogEndDistance");
+                    }
+
+                    Reply(ctx, 200, new JObject
+                    {
+                        ["ok"]      = true,
+                        ["applied"] = applied
+                    }.ToString(Formatting.None));
+                });
+
+                return;
+            }
         }
         catch (Exception e)
         {
@@ -1591,6 +1859,12 @@ public class UnityMcpBridgeServer
 
     static string ErrJson(string message) =>
         new JObject { ["error"] = message }.ToString(Formatting.None);
+
+    static Color ParseColor(JObject obj) => new Color(
+        obj["r"]?.Value<float>() ?? 0f,
+        obj["g"]?.Value<float>() ?? 0f,
+        obj["b"]?.Value<float>() ?? 0f,
+        obj["a"]?.Value<float>() ?? 1f);
 
     static JObject BoundsToJson(Bounds b) => new JObject
     {
