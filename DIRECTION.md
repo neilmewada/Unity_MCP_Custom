@@ -1,87 +1,60 @@
-# Project Direction — Unity MCP Custom
+# Project Direction
 
-Working notes from an advisor-framing discussion (2026-09-03). Advisor knows AI/agentic
-systems, not Unity/gaming, and evaluates master's projects on: **(1) problem, (2) technical
-contribution, (3) evaluation/validation**. Current project was assessed as bachelor's-level —
-this doc reframes it to hit that bar without abandoning the existing Unity/MCP infrastructure.
+**Pitch title (verbal, not the report title):** Agentic Workflow & Systems for Game Developers
 
-## Why the current framing reads as bachelor's-level
+## Problem
 
-"Hook an LLM agent up to Unity via MCP and have it place assets to build a level" demonstrates
-that something *works*. It doesn't state an open problem, doesn't produce a reusable method, and
-has no evaluation against a baseline. That's the gap to close.
+LLM agents are unreliable at spatial/tool-use tasks when tools expose only raw geometry
+(position, size) instead of relational meaning (how a piece connects/faces/aligns). The agent
+guesses and guesses wrong — same grounding failure seen in computer-use and GUI agents. That
+defeats the point of automation if a human has to keep correcting it.
 
-The concrete symptom that exposed this: Claude, acting as the agent, mis-rotates tile-kit
-prefabs (e.g. path corner tiles) because the only tools available are generic, reflection-style
-primitives (`set_transform`, `find_assets` + AABB bounds). Bounding boxes describe size, not
-orientation semantics — a corner tile's bounds are identical at 0°/90°/180°/270°, so the agent
-has no way to determine or verify which way a socket/opening faces. That's a diagnosable
-instance of a known problem, not a one-off bug.
+## Technical Contribution
 
-## Problem statement
+Map the fix onto the standard agent loop — this is the actual scope of the build:
 
-LLM agents reliably fail at tasks requiring precise, continuous spatial/geometric reasoning
-when given only generic, reflection-style action APIs. This is the same grounding failure
-documented in computer-use agents (misclicking screen coordinates), GUI agents, and robotic
-manipulation agents (misjudging grasp pose) — but there is comparatively little work on **how
-tool/API design itself affects grounding reliability** for spatially-embodied agents, as opposed
-to just scaling the underlying model. Game-engine level editing is a cheap, fully-instrumented,
-ground-truth-checkable testbed for studying this.
+| Stage | Currently | Contribution |
+|---|---|---|
+| Plan | Text reasoning from asset bounds | unchanged |
+| Act | Generic tools force the agent to guess rotation/orientation | Semantic tool schema (sockets for modular kits, relational constraints — facing/clearance/alignment — for freeform assets) |
+| Observe | A screenshot the agent visually judges | Structured validator output (pass/fail + location, not a picture) |
+| Decide | Nothing — errors go unnoticed or get manually fixed | Autonomous self-correction: re-act on flagged failures, re-check |
+| Memory | None — same mistake every session | Persist agent corrections; reuse on future attempts |
 
-## Technical contribution
+## Scope
 
-Not "a tower defense level" — a **tool-abstraction methodology**, implemented as reusable MCP
-tools, that:
+Level design / spatial placement is the **demonstration domain**, not the limit of the title.
+The loop above is domain-agnostic in principle; only spatial placement is built and evaluated
+here. Other agentic game-dev tasks (code gen, balancing, testing) are future work, not deliverables.
 
-1. **Moves precise geometric computation out of the LLM and into deterministic code.**
-   Semantic/relational primitives (socket-aware placement, grid-based layout tools) replace raw
-   transform setters, so the agent expresses *intent* ("path goes N, N, E, E, S") and the bridge
-   computes the correct prefab + rotation from authored socket metadata.
-2. **Closes the feedback loop.** A `validate_connectivity`-style tool gives the agent a
-   structured pass/fail + error location, enabling autonomous self-correction instead of relying
-   on a human eyeballing a screenshot. This is the part that is "agentic" in the strict sense:
-   perceive → act → observe → repair, without a human in the per-action loop.
+## Evaluation
 
-The contribution is the *design pattern and its implementation* — something transferable to
-other agent-in-environment setups, not just this scene.
+Three arms, same fixed task suite:
 
-## Evaluation plan
+1. Manual (human baseline)
+2. AI + generic tools (current pipeline)
+3. AI + semantic tools + validator + memory (contribution)
 
-Controlled comparison on a fixed suite of level-design tasks:
+- **Primary**: 2 vs. 3 — placement/connectivity accuracy, corrections needed, tool-calls per success. Isolates the contribution.
+- **Secondary/motivating**: 3 vs. 1 — speed and quality vs. manual. The payoff, not the proof.
+- **Generality check**: run 2 vs. 3 on two structurally different task types — a modular tile kit (sockets) and a freeform asset set (relational constraints) — not two games.
+- **Memory check**: error rate across repeated attempts/sessions, with vs. without persisted corrections — a learning curve, not just a bar chart.
 
-- **Baseline**: generic tools only (current `set_transform`, `find_assets`+bounds).
-- **Treatment**: semantic/socket tools + closed-loop verification.
-- **Metrics**: placement/connectivity accuracy, tool-calls or tokens per successful task, rate
-  of autonomous self-correction vs. required human intervention.
+## Related work anchors
 
-Without this comparison the project is an artifact; with it, it's a result.
+- Wave Function Collapse / constraint-based tile synthesis — the deterministic matching problem is known; the contribution is agent-directed + self-verifying, not the algorithm itself.
+- Voyager — LLM agent with a persistent skill/memory library, same shape as the Memory row above.
+- Computer-use / GUI-agent benchmarks (WebArena, OSWorld) — same grounding-failure category, different domain.
 
-## Positioning / related work
+## Timeline (8 two-week deliverables)
 
-Frame as extending, not duplicating:
-
-- **Voyager** (LLM agent autonomously building skills in Minecraft) — agent-in-a-rich-environment
-  precedent.
-- **Computer-use / GUI-agent benchmarks** (WebArena, OSWorld) — same grounding-failure category
-  (imprecise action in continuous space), different domain.
-- This project's niche: 3D spatial tool-design for embodied agents, a narrower and less
-  picked-over corner of that space.
-
-## Immediate next steps
-
-1. Author socket/connector metadata on tile prefabs (one-time, human or scripted pass) —
-   direction empty children or a small enum component per tile.
-2. Add `unity_place_path` / `unity_place_grid` tool(s): C#-side socket resolution computes
-   prefab + rotation; Claude supplies only grid/direction intent.
-3. Add `unity_validate_connectivity` (or similar) returning structured mismatch data.
-4. Define the fixed task suite and metrics before building more levels, so baseline numbers can
-   be captured on the *current* generic-tool pipeline for comparison.
-5. Draft the problem/contribution/evaluation framing above into the actual project proposal /
-   thesis document once the advisor confirms this direction.
-
-## Open question
-
-Whether to keep tower defense as the demonstration genre or pick a task suite independent of
-any specific game genre. Current lean: keep tower defense — it's grid-shaped by nature and the
-existing tile-kit failure case is already a concrete, reproducible instance of the problem — but
-this isn't load-bearing for the research framing above, which is genre-agnostic.
+| # | Weeks | Deliverable |
+|---|---|---|
+| 1 | 1–2 | Problem + related work + finalized evaluation design (this doc, advisor-reviewed) |
+| 2 | 3–4 | Baseline data: current pipeline instrumented, run on tile-path task |
+| 3 | 5–6 | Socket schema + docking-based resolver tool (task 1, size-agnostic) |
+| 4 | 7–8 | Validator + self-repair loop; first ablation result (task 1) |
+| 5 | 9–10 | Relational-constraint schema + resolver for freeform asset set (task 2) |
+| 6 | 11–12 | Validator + ablation result (task 2); cross-task comparison |
+| 7 | 13–14 | Manual baseline run; full 3-arm dataset across both tasks |
+| 8 | 15–16 | Write-up, results, limitations/future work, presentation |
