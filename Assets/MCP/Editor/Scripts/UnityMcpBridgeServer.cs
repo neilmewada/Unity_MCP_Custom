@@ -1813,6 +1813,246 @@ public class UnityMcpBridgeServer
 
                 return;
             }
+
+            // ── POST /validate_path ───────────────────────────────────────────────
+            if (ctx.Request.HttpMethod == "POST" && path == "validate_path")
+            {
+                JObject jbody;
+                try { jbody = JObject.Parse(ReadBody(ctx)); }
+                catch { Reply(ctx, 400, ErrJson("invalid JSON body")); return; }
+
+                int? groupInstanceId = jbody["groupInstanceId"]?.Value<int?>();
+                var instanceIdsToken = jbody["instanceIds"] as JArray;
+
+                float tolerance = jbody["tolerance"]?.Value<float?>() ?? 0.2f;
+
+                var spawnPattern = jbody["spawnNamePattern"]?.Value<string>();
+                if (string.IsNullOrWhiteSpace(spawnPattern)) spawnPattern = "spawn";
+
+                var exitPattern = jbody["exitNamePattern"]?.Value<string>();
+                if (string.IsNullOrWhiteSpace(exitPattern)) exitPattern = "spawn-end";
+
+                if (!groupInstanceId.HasValue && (instanceIdsToken == null || instanceIdsToken.Count == 0))
+                {
+                    Reply(ctx, 400, ErrJson("provide either groupInstanceId or a non-empty instanceIds array"));
+                    return;
+                }
+
+                EnqueueUnityAction(ctx, () =>
+                {
+                    var gos = new List<GameObject>();
+
+                    if (groupInstanceId.HasValue)
+                    {
+                        var obj = EditorUtility.InstanceIDToObject(groupInstanceId.Value);
+                        GameObject groupGo = obj as GameObject;
+                        if (groupGo == null && obj is Component gc) groupGo = gc.gameObject;
+                        if (groupGo == null) { Reply(ctx, 404, ErrJson("groupInstanceId not found")); return; }
+
+                        var allTransforms = groupGo.GetComponentsInChildren<Transform>(true);
+                        foreach (var t in allTransforms)
+                        {
+                            if (t == null || t.gameObject == groupGo) continue;
+                            gos.Add(t.gameObject);
+                        }
+                    }
+                    else
+                    {
+                        foreach (var tok in instanceIdsToken)
+                        {
+                            var obj = EditorUtility.InstanceIDToObject(tok.Value<int>());
+                            GameObject go = obj as GameObject;
+                            if (go == null && obj is Component c) go = c.gameObject;
+                            if (go != null) gos.Add(go);
+                        }
+                    }
+
+                    if (gos.Count == 0) { Reply(ctx, 400, ErrJson("no valid GameObjects resolved from groupInstanceId/instanceIds")); return; }
+
+                    var tiles = new List<PathTileInfo>();
+                    var warnings = new JArray();
+                    var failures = new JArray();
+
+                    foreach (var go in gos)
+                    {
+                        string prefabName;
+                        var assetPath = PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(go);
+                        prefabName = !string.IsNullOrEmpty(assetPath) ? Path.GetFileNameWithoutExtension(assetPath) : go.name;
+
+                        Bounds? bounds = null;
+                        var renderers = go.GetComponentsInChildren<Renderer>(true);
+                        if (renderers.Length > 0)
+                        {
+                            var b = renderers[0].bounds;
+                            for (int i = 1; i < renderers.Length; i++) b.Encapsulate(renderers[i].bounds);
+                            bounds = b;
+                        }
+                        else
+                        {
+                            var colliders = go.GetComponentsInChildren<Collider>(true);
+                            if (colliders.Length > 0)
+                            {
+                                var b = colliders[0].bounds;
+                                for (int i = 1; i < colliders.Length; i++) b.Encapsulate(colliders[i].bounds);
+                                bounds = b;
+                            }
+                        }
+                        if (!bounds.HasValue) continue; // no geometry (e.g. an organizational empty) — not a tile, skip
+
+                        bool parsedOk = TryParseOpenEdges(prefabName, out var localEdges, out var isNoPath);
+
+                        var tile = new PathTileInfo
+                        {
+                            instanceId = go.GetInstanceID(),
+                            prefabName = prefabName,
+                            bounds     = bounds.Value,
+                            isSpawn = prefabName.IndexOf(spawnPattern, StringComparison.OrdinalIgnoreCase) >= 0
+                                      && prefabName.IndexOf(exitPattern, StringComparison.OrdinalIgnoreCase) < 0,
+                            isExit  = prefabName.IndexOf(exitPattern, StringComparison.OrdinalIgnoreCase) >= 0
+                        };
+
+                        if (!parsedOk)
+                        {
+                            warnings.Add(new JObject
+                            {
+                                ["tileInstanceId"] = tile.instanceId,
+                                ["prefabName"]      = prefabName,
+                                ["reason"]          = "unrecognized name suffix, excluded from adjacency checks"
+                            });
+                            tile.worldOpenEdges = new HashSet<Direction>();
+                        }
+                        else if (isNoPath)
+                        {
+                            tile.worldOpenEdges = new HashSet<Direction>();
+                        }
+                        else if (!IsAxisAligned(go.transform.eulerAngles.y))
+                        {
+                            failures.Add(new JObject
+                            {
+                                ["tileInstanceId"] = tile.instanceId,
+                                ["position"] = new JObject { ["x"] = go.transform.position.x, ["y"] = go.transform.position.y, ["z"] = go.transform.position.z },
+                                ["reason"]   = $"tile rotation {go.transform.eulerAngles.y:F1} is not aligned to a 90-degree step"
+                            });
+                            tile.worldOpenEdges = new HashSet<Direction>();
+                        }
+                        else
+                        {
+                            tile.worldOpenEdges = RotateEdges(localEdges, go.transform.eulerAngles.y);
+                        }
+
+                        tiles.Add(tile);
+                    }
+
+                    var adjacency = new Dictionary<int, Dictionary<Direction, int>>();
+                    foreach (var tile in tiles) adjacency[tile.instanceId] = new Dictionary<Direction, int>();
+
+                    foreach (var tile in tiles)
+                    {
+                        foreach (var edge in tile.worldOpenEdges)
+                        {
+                            var candidates = new List<PathTileInfo>();
+                            foreach (var other in tiles)
+                            {
+                                if (other.instanceId == tile.instanceId) continue;
+                                if (IsTouching(tile.bounds, other.bounds, edge, tolerance)) candidates.Add(other);
+                            }
+
+                            if (candidates.Count == 0)
+                            {
+                                failures.Add(new JObject
+                                {
+                                    ["tileInstanceId"] = tile.instanceId,
+                                    ["position"] = new JObject { ["x"] = tile.bounds.center.x, ["y"] = tile.bounds.center.y, ["z"] = tile.bounds.center.z },
+                                    ["direction"] = edge.ToString(),
+                                    ["reason"]    = "dangling edge - no neighbor tile found in this direction"
+                                });
+                                continue;
+                            }
+
+                            if (candidates.Count > 1)
+                            {
+                                var ids = new JArray();
+                                foreach (var cand in candidates) ids.Add(cand.instanceId);
+                                failures.Add(new JObject
+                                {
+                                    ["tileInstanceId"] = tile.instanceId,
+                                    ["direction"]      = edge.ToString(),
+                                    ["reason"]          = "ambiguous neighbors - more than one tile touches on this side",
+                                    ["candidateInstanceIds"] = ids
+                                });
+                                continue;
+                            }
+
+                            var neighbor = candidates[0];
+                            if (!neighbor.worldOpenEdges.Contains(Opposite(edge)))
+                            {
+                                failures.Add(new JObject
+                                {
+                                    ["tileInstanceId"]     = tile.instanceId,
+                                    ["neighborInstanceId"] = neighbor.instanceId,
+                                    ["direction"]          = edge.ToString(),
+                                    ["reason"]             = "mismatched connection - neighbor does not have a matching opening"
+                                });
+                                continue;
+                            }
+
+                            adjacency[tile.instanceId][edge] = neighbor.instanceId;
+                        }
+                    }
+
+                    var spawns = tiles.FindAll(t => t.isSpawn);
+                    var exits  = tiles.FindAll(t => t.isExit);
+                    var reachableFromAnySpawn = new HashSet<int>();
+
+                    foreach (var spawn in spawns)
+                    {
+                        var visited = new HashSet<int>();
+                        var queue = new Queue<int>();
+                        queue.Enqueue(spawn.instanceId);
+                        bool foundExit = false;
+
+                        while (queue.Count > 0)
+                        {
+                            var current = queue.Dequeue();
+                            if (!visited.Add(current)) continue;
+                            reachableFromAnySpawn.Add(current);
+                            if (exits.Exists(e => e.instanceId == current)) foundExit = true;
+                            if (adjacency.TryGetValue(current, out var links))
+                                foreach (var n in links.Values) queue.Enqueue(n);
+                        }
+
+                        if (!foundExit)
+                        {
+                            failures.Add(new JObject
+                            {
+                                ["tileInstanceId"] = spawn.instanceId,
+                                ["reason"]          = "no continuous path from this spawn to any exit"
+                            });
+                        }
+                    }
+
+                    foreach (var exit in exits)
+                    {
+                        if (!reachableFromAnySpawn.Contains(exit.instanceId))
+                        {
+                            failures.Add(new JObject
+                            {
+                                ["tileInstanceId"] = exit.instanceId,
+                                ["reason"]          = "exit is not reachable from any spawn (orphaned)"
+                            });
+                        }
+                    }
+
+                    Reply(ctx, 200, new JObject
+                    {
+                        ["passed"]   = failures.Count == 0,
+                        ["failures"] = failures,
+                        ["warnings"] = warnings
+                    }.ToString(Formatting.None));
+                });
+
+                return;
+            }
         }
         catch (Exception e)
         {
@@ -2116,4 +2356,95 @@ public class UnityMcpBridgeServer
         EditorUtility.SetDirty(target);
         return (applied, errors);
     }
+
+    // ── Path validation helpers ───────────────────────────────────────────────
+
+    enum Direction { N, E, S, W }
+
+    static readonly Direction[] DirOrder = { Direction.N, Direction.E, Direction.S, Direction.W };
+
+    class PathTileInfo
+    {
+        public int instanceId;
+        public string prefabName;
+        public Bounds bounds;
+        public HashSet<Direction> worldOpenEdges;
+        public bool isSpawn;
+        public bool isExit;
+    }
+
+    // Extracts open edges from a trailing suffix like "-S_E" or "_S" (letters possibly
+    // underscore-joined, hyphen- or underscore-attached to the base name). "_nopath"
+    // (any case) is reported via isNoPath instead of matching the letter pattern.
+    // Returns false if neither form is found (caller treats the tile as "unknown").
+    static bool TryParseOpenEdges(string prefabName, out HashSet<Direction> edges, out bool isNoPath)
+    {
+        edges = new HashSet<Direction>();
+        isNoPath = false;
+        if (string.IsNullOrEmpty(prefabName)) return false;
+
+        if (prefabName.EndsWith("nopath", StringComparison.OrdinalIgnoreCase))
+        {
+            isNoPath = true;
+            return true;
+        }
+
+        var match = System.Text.RegularExpressions.Regex.Match(prefabName, @"[-_]([NESW](?:_[NESW])*)$");
+        if (!match.Success) return false;
+
+        foreach (var letter in match.Groups[1].Value.Split('_'))
+        {
+            if (Enum.TryParse<Direction>(letter, out var d)) edges.Add(d);
+        }
+        return edges.Count > 0;
+    }
+
+    static HashSet<Direction> RotateEdges(HashSet<Direction> localEdges, float yRotation)
+    {
+        int steps = Mathf.RoundToInt(yRotation / 90f);
+        steps = ((steps % 4) + 4) % 4;
+
+        var rotated = new HashSet<Direction>();
+        foreach (var e in localEdges)
+        {
+            int idx = Array.IndexOf(DirOrder, e);
+            rotated.Add(DirOrder[(idx + steps) % 4]);
+        }
+        return rotated;
+    }
+
+    static bool IsAxisAligned(float yRotation, float toleranceDeg = 2f)
+    {
+        float mod = yRotation % 90f;
+        if (mod < 0) mod += 90f;
+        return mod <= toleranceDeg || mod >= (90f - toleranceDeg);
+    }
+
+    static Direction Opposite(Direction d)
+    {
+        switch (d)
+        {
+            case Direction.N: return Direction.S;
+            case Direction.S: return Direction.N;
+            case Direction.E: return Direction.W;
+            case Direction.W: return Direction.E;
+        }
+        throw new ArgumentException("unknown direction");
+    }
+
+    // Face-to-face touching check — robust to mixed tile footprints, no fixed grid size assumed.
+    static bool IsTouching(Bounds a, Bounds b, Direction dir, float tolerance)
+    {
+        switch (dir)
+        {
+            case Direction.N: return Mathf.Abs(a.max.z - b.min.z) <= tolerance && RangesOverlap(a.min.x, a.max.x, b.min.x, b.max.x);
+            case Direction.S: return Mathf.Abs(a.min.z - b.max.z) <= tolerance && RangesOverlap(a.min.x, a.max.x, b.min.x, b.max.x);
+            case Direction.E: return Mathf.Abs(a.max.x - b.min.x) <= tolerance && RangesOverlap(a.min.z, a.max.z, b.min.z, b.max.z);
+            case Direction.W: return Mathf.Abs(a.min.x - b.max.x) <= tolerance && RangesOverlap(a.min.z, a.max.z, b.min.z, b.max.z);
+        }
+        return false;
+    }
+
+    static bool RangesOverlap(float aMin, float aMax, float bMin, float bMax) =>
+        aMin < bMax - 0.001f && aMax > bMin + 0.001f;
 }

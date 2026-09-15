@@ -461,6 +461,24 @@ class ScreenshotArgs(BaseModel):
     width: int = Field(1920, ge=64, le=3840)
     height: int = Field(1080, ge=64, le=2160)
 
+
+class ValidatePathArgs(BaseModel):
+    groupInstanceId: Optional[int] = Field(None, description=(
+        "InstanceId of a parent GameObject — all descendants with geometry are checked. "
+        "Provide this or instanceIds, not both."
+    ))
+    instanceIds: Optional[List[int]] = Field(None, description=(
+        "Explicit list of tile instanceIds to check, if not using groupInstanceId."
+    ))
+    tolerance: float = Field(0.2, description="World-unit tolerance for deciding whether two tiles' bounds are touching.")
+    spawnNamePattern: str = Field("spawn", description=(
+        "Case-insensitive substring identifying spawn (path entry) tiles by prefab name. "
+        "A tile matching this AND not matching exitNamePattern is treated as a spawn."
+    ))
+    exitNamePattern: str = Field("spawn-end", description=(
+        "Case-insensitive substring identifying exit (path end) tiles by prefab name."
+    ))
+
 @mcp.tool()
 def unity_list_gameobjects(args: ListGameObjectsArgs) -> Dict[str, Any]:
     """
@@ -861,6 +879,30 @@ def unity_instantiate_prefab(args: InstantiatePrefabArgs) -> Dict[str, Any]:
     Returns: { instanceId, name, assetPath }
     """
     return unity.post("/instantiate_prefab", json_body=args.model_dump(exclude_none=True))
+
+@mcp.tool()
+def unity_validate_path(args: ValidatePathArgs) -> Dict[str, Any]:
+    """
+    Check whether a set of placed tiles forms a correctly connected path, using each
+    tile's prefab name (open-edge suffix, e.g. 'tile-corner-large-S_E', '_nopath') and
+    its actual world rotation and bounds — no screenshot needed.
+
+    Checks performed:
+    - Each tile's local open edges are rotated into world space from its real Y rotation.
+    - Every open edge must touch a neighbor tile (found via real bounds, not a fixed grid
+      size) whose matching opposite edge is also open.
+    - Ambiguous touches (more than one candidate neighbor) are flagged, not silently resolved.
+    - Every spawn tile must reach at least one exit tile via the confirmed connections;
+      every exit tile must be reachable from at least one spawn (no orphaned exits).
+    - A tile rotated off a 90-degree step is flagged directly rather than silently rounded.
+
+    Tiles whose prefab name has no recognized suffix are excluded from adjacency checks
+    and listed in 'warnings' instead of 'failures' — rename them before trusting a clean
+    result on a level that includes them.
+
+    Returns: { passed, failures: [{tileInstanceId, position?, direction?, reason, ...}], warnings: [...] }
+    """
+    return unity.post("/validate_path", json_body=args.model_dump(exclude_none=True))
 
 if __name__ == "__main__":
     # Minimal: expose MCP over streamable HTTP (good for Inspector and most clients).

@@ -146,6 +146,12 @@ Tools are grouped by their primary concern:
 |------|------|-------------|
 | `unity_set_environment` | POST `/set_environment` | Skybox, ambient mode/color, fog — all in one call |
 
+#### Validation
+
+| Tool | HTTP | Description |
+|------|------|-------------|
+| `unity_validate_path` | POST `/validate_path` | Check tile-path connectivity from prefab name suffixes + real transforms/bounds — structured pass/fail, no screenshot |
+
 #### Capture
 
 | Tool | HTTP | Description |
