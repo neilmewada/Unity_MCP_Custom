@@ -1875,9 +1875,9 @@ public class UnityMcpBridgeServer
 
                     foreach (var go in gos)
                     {
-                        string prefabName;
                         var assetPath = PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(go);
-                        prefabName = !string.IsNullOrEmpty(assetPath) ? Path.GetFileNameWithoutExtension(assetPath) : go.name;
+                        if (string.IsNullOrEmpty(assetPath)) continue; // not a prefab instance — not a grid tile, skip entirely
+                        string prefabName = Path.GetFileNameWithoutExtension(assetPath);
 
                         Bounds? bounds = null;
                         var renderers = go.GetComponentsInChildren<Renderer>(true);

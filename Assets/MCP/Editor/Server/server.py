@@ -904,6 +904,13 @@ def unity_validate_path(args: ValidatePathArgs) -> Dict[str, Any]:
     having no edges to check — not a failure, not a warning, since most of a level's tiles
     (ground, props, towers) are never meant to carry a direction suffix in the first place.
 
+    Objects with no prefab connection at all (raw primitives, empty organizational GameObjects —
+    e.g. a background plane made via unity_create_gameobject) are skipped entirely, checks and
+    all. Everything this tool is meant to police is created via unity_instantiate_prefab /
+    unity_batch_instantiate, which always preserves a real prefab link; a missing link is a
+    reliable, structural signal that an object was never meant to be a grid tile, with no name
+    matching involved.
+
     Returns: { passed, failures: [{tileInstanceId, prefabName?, position?, direction?, reason, ...}], warnings: [...] }
     """
     return unity.post("/validate_path", json_body=args.model_dump(exclude_none=True))
