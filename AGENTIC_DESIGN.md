@@ -52,6 +52,6 @@ agentic workflow rather than a good validator operated by hand.
 
 ## Related work
 
-The loop mirrors a sibling project's (same team) **Read → Act → Verify → Fix** loop for a
+The loop mirrors **Read → Act → Verify → Fix** loop for a
 context-aware Unity coding agent — same pattern (act, then check against real structure, then
 correct), applied here to spatial tile placement instead of code compilation.
