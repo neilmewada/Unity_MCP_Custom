@@ -1899,6 +1899,17 @@ public class UnityMcpBridgeServer
                         }
                         if (!bounds.HasValue) continue; // no geometry (e.g. an organizational empty) — not a tile, skip
 
+                        if (!IsUnitScale(go.transform.lossyScale))
+                        {
+                            var s = go.transform.lossyScale;
+                            failures.Add(new JObject
+                            {
+                                ["tileInstanceId"] = go.GetInstanceID(),
+                                ["position"] = new JObject { ["x"] = go.transform.position.x, ["y"] = go.transform.position.y, ["z"] = go.transform.position.z },
+                                ["reason"] = $"tile scale ({s.x:F2}, {s.y:F2}, {s.z:F2}) is not 1:1:1 — grid tiles must not be scaled"
+                            });
+                        }
+
                         bool parsedOk = TryParseOpenEdges(prefabName, out var localEdges, out var isNoPath);
 
                         var tile = new PathTileInfo
@@ -1911,28 +1922,23 @@ public class UnityMcpBridgeServer
                             isExit  = prefabName.IndexOf(exitPattern, StringComparison.OrdinalIgnoreCase) >= 0
                         };
 
-                        if (!parsedOk)
-                        {
-                            warnings.Add(new JObject
-                            {
-                                ["tileInstanceId"] = tile.instanceId,
-                                ["prefabName"]      = prefabName,
-                                ["reason"]          = "unrecognized name suffix, excluded from adjacency checks"
-                            });
-                            tile.worldOpenEdges = new HashSet<Direction>();
-                        }
-                        else if (isNoPath)
-                        {
-                            tile.worldOpenEdges = new HashSet<Direction>();
-                        }
-                        else if (!IsAxisAligned(go.transform.eulerAngles.y))
+                        // Rotation alignment applies to every tile, regardless of whether it carries
+                        // a recognized path suffix — a misrotated prop is still a real placement bug.
+                        if (!IsAxisAligned(go.transform.eulerAngles.y))
                         {
                             failures.Add(new JObject
                             {
                                 ["tileInstanceId"] = tile.instanceId,
+                                ["prefabName"] = prefabName,
                                 ["position"] = new JObject { ["x"] = go.transform.position.x, ["y"] = go.transform.position.y, ["z"] = go.transform.position.z },
                                 ["reason"]   = $"tile rotation {go.transform.eulerAngles.y:F1} is not aligned to a 90-degree step"
                             });
+                            tile.worldOpenEdges = new HashSet<Direction>();
+                        }
+                        else if (!parsedOk || isNoPath)
+                        {
+                            // No recognized suffix (not a path tile) or an explicit no-path tile —
+                            // neither is a failure, it just has no edges to check.
                             tile.worldOpenEdges = new HashSet<Direction>();
                         }
                         else
@@ -2418,6 +2424,13 @@ public class UnityMcpBridgeServer
         float mod = yRotation % 90f;
         if (mod < 0) mod += 90f;
         return mod <= toleranceDeg || mod >= (90f - toleranceDeg);
+    }
+
+    static bool IsUnitScale(Vector3 lossyScale, float tolerance = 0.02f)
+    {
+        return Mathf.Abs(lossyScale.x - 1f) <= tolerance
+            && Mathf.Abs(lossyScale.y - 1f) <= tolerance
+            && Mathf.Abs(lossyScale.z - 1f) <= tolerance;
     }
 
     static Direction Opposite(Direction d)

@@ -894,13 +894,17 @@ def unity_validate_path(args: ValidatePathArgs) -> Dict[str, Any]:
     - Ambiguous touches (more than one candidate neighbor) are flagged, not silently resolved.
     - Every spawn tile must reach at least one exit tile via the confirmed connections;
       every exit tile must be reachable from at least one spawn (no orphaned exits).
-    - A tile rotated off a 90-degree step is flagged directly rather than silently rounded.
+    - A tile rotated off a 90-degree step is flagged directly rather than silently rounded —
+      this applies to every tile with geometry, not just ones with a recognized path suffix,
+      since a misrotated prop/ground tile is a real placement bug too.
+    - A tile whose scale isn't 1:1:1 is flagged directly — grid tiles must not be scaled,
+      since the connectivity math assumes a 1x1 footprint. Also applies to every tile.
 
-    Tiles whose prefab name has no recognized suffix are excluded from adjacency checks
-    and listed in 'warnings' instead of 'failures' — rename them before trusting a clean
-    result on a level that includes them.
+    Tiles whose prefab name has no recognized suffix (not a path tile) are simply treated as
+    having no edges to check — not a failure, not a warning, since most of a level's tiles
+    (ground, props, towers) are never meant to carry a direction suffix in the first place.
 
-    Returns: { passed, failures: [{tileInstanceId, position?, direction?, reason, ...}], warnings: [...] }
+    Returns: { passed, failures: [{tileInstanceId, prefabName?, position?, direction?, reason, ...}], warnings: [...] }
     """
     return unity.post("/validate_path", json_body=args.model_dump(exclude_none=True))
 
