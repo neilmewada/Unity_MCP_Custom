@@ -48,7 +48,7 @@ T = tree-quad / tree-double  t = tree (single)  ~ = river
 p = premium buildable   . = plain buildable
 ```
 
-## Path group (`Path`) — 34 tiles
+## Path group (`Path`) — 29 tiles
 
 Rotation column is Unity Y euler. "Opens" is the resulting world-space open edges.
 
@@ -74,7 +74,7 @@ Rotation column is Unity Y euler. "Opens" is the resulting world-space open edge
 | (10,3)…(10,7) | tile-straight-N_S | 0 | N,S | East bank run |
 | (10,8) | tile-end-round-N | 180 | S | Base |
 
-Route length: 24 tiles from Spawn A, 22 from Spawn B.
+Route length: 24 tiles from Spawn A, 21 from Spawn B.
 
 ## River group (`River`) — 15 tiles
 
