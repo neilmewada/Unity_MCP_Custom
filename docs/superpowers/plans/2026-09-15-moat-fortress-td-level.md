@@ -147,7 +147,7 @@ Call `unity_create_gameobject(name=<name>, position={x:0,y:0,z:0})` for `-- Path
 
 - [ ] **Step 1: Place the 15 river tiles**
 
-`RS` = `Assets/Demo/Models/tile-river-straight.fbx`, `RC` = `Assets/Demo/Models/tile-river-corner-S_E.fbx`.
+`RS` = `Assets/Demo/Models/tile-river-straight.fbx`, `RC` = `Assets/Demo/Models/tile-river-corner-N_W.fbx` (verified: opens N,W at rot 0; was mislabeled S_E).
 ```
 unity_batch_instantiate(parentInstanceId=RIVER_GROUP, instances=[
   {assetPath:RS, position:{x:0,y:0,z:4}, rotation:{x:0,y:90,z:0}},
@@ -157,7 +157,7 @@ unity_batch_instantiate(parentInstanceId=RIVER_GROUP, instances=[
   {assetPath:RS, position:{x:4,y:0,z:4}, rotation:{x:0,y:90,z:0}},
   {assetPath:RS, position:{x:6,y:0,z:4}, rotation:{x:0,y:90,z:0}},
   {assetPath:RS, position:{x:7,y:0,z:4}, rotation:{x:0,y:90,z:0}},
-  {assetPath:RC, position:{x:8,y:0,z:4}, rotation:{x:0,y:180,z:0}},
+  {assetPath:RC, position:{x:8,y:0,z:4}, rotation:{x:0,y:0,z:0}},
   {assetPath:RS, position:{x:8,y:0,z:5},  rotation:{x:0,y:0,z:0}},
   {assetPath:RS, position:{x:8,y:0,z:6},  rotation:{x:0,y:0,z:0}},
   {assetPath:RS, position:{x:8,y:0,z:7},  rotation:{x:0,y:0,z:0}},
@@ -189,14 +189,14 @@ unity_batch_instantiate(parentInstanceId=PATH_GROUP, instances=[
   {assetPath:CO, position:{x:5,y:0,z:8},  rotation:{x:0,y:180,z:0}},
   {assetPath:ST, position:{x:5,y:0,z:6},  rotation:{x:0,y:0,z:0}},
   {assetPath:ST, position:{x:5,y:0,z:5},  rotation:{x:0,y:0,z:0}},
-  {assetPath:BRIDGE_PATH, position:{x:5,y:0,z:4}, rotation:{x:0,y:<0 or 90>,z:0}},
+  {assetPath:BRIDGE_PATH, position:{x:5,y:0,z:4}, rotation:{x:0,y:90,z:0}},  // BRIDGE_AXIS verified E_W
   {assetPath:ST, position:{x:5,y:0,z:3},  rotation:{x:0,y:0,z:0}},
   {assetPath:CO, position:{x:5,y:0,z:2},  rotation:{x:0,y:90,z:0}},
   {assetPath:ST, position:{x:6,y:0,z:2},  rotation:{x:0,y:90,z:0}},
   {assetPath:ST, position:{x:7,y:0,z:2},  rotation:{x:0,y:90,z:0}},
   {assetPath:ST, position:{x:8,y:0,z:2},  rotation:{x:0,y:90,z:0}},
   {assetPath:ST, position:{x:9,y:0,z:2},  rotation:{x:0,y:90,z:0}},
-  {assetPath:CO, position:{x:10,y:0,z:2}, rotation:{x:0,y:270,z:0}},
+  {assetPath:CO, position:{x:10,y:0,z:2}, rotation:{x:0,y:0,z:0}},
   {assetPath:ST, position:{x:10,y:0,z:3}, rotation:{x:0,y:0,z:0}},
   {assetPath:ST, position:{x:10,y:0,z:4}, rotation:{x:0,y:0,z:0}},
   {assetPath:ST, position:{x:10,y:0,z:5}, rotation:{x:0,y:0,z:0}},

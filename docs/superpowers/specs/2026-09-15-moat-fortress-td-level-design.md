@@ -66,11 +66,11 @@ Rotation column is Unity Y euler. "Opens" is the resulting world-space open edge
 | (6,8) | tile-corner-square-N_W | 0 | N,W | |
 | (5,8) | tile-corner-square-N_W | 180 | S,E | |
 | (5,6),(5,5) | tile-straight-N_S | 0 | N,S | Chokepoint 1 |
-| (5,4) | tile-river-bridge (renamed with confirmed suffix) | 0 or 90, per verification | N,S | Chokepoint 2 |
+| (5,4) | tile-river-bridge-E_W | 90 | N,S | Chokepoint 2 |
 | (5,3) | tile-straight-N_S | 0 | N,S | |
 | (5,2) | tile-corner-square-N_W | 90 | E,N | |
 | (6,2)…(9,2) | tile-straight-N_S | 90 | E,W | |
-| (10,2) | tile-corner-square-N_W | 270 | W,S | |
+| (10,2) | tile-corner-square-N_W | 0 | N,W | |
 | (10,3)…(10,7) | tile-straight-N_S | 0 | N,S | East bank run |
 | (10,8) | tile-end-round-N | 180 | S | Base |
 
@@ -81,7 +81,7 @@ Route length: 24 tiles from Spawn A, 21 from Spawn B.
 | Cell | Asset | RotY |
 |---|---|---|
 | (0,4)…(4,4), (6,4), (7,4) | tile-river-straight (N-S at rot 0) | 90 |
-| (8,4) | tile-river-corner-S_E | 180 (opens N,W) |
+| (8,4) | tile-river-corner-N_W (verified; was mislabeled S_E) | 0 (opens N,W) |
 | (8,5)…(8,11) | tile-river-straight | 0 |
 
 ## Ground group (`Ground`)
