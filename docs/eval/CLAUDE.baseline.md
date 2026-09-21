@@ -1,0 +1,127 @@
+# Unity MCP — Claude Level Design Guide
+
+## Project Overview
+This is a Unity project with an MCP server bridge. Claude has direct access to the Unity Editor via MCP tools to assist with level design, scene setup, and GameObject management.
+
+---
+
+## Core Workflow Rules
+
+### Plan Before You Build
+Always reason through the full layout in text **before** making any tool calls:
+1. State the overall structure — grid size, zones, focal points, player flow
+2. Calculate all positions mathematically from known bounds
+3. Execute in as few tool calls as possible — prefer `unity_batch_instantiate` over repeated single placements
+
+Never improvise placement as you go. A bad plan executed fast is better than no plan.
+
+### Use Bounds for All Placement Math
+Always call `unity_find_assets(includeSize=True)` before placing tileable assets. Use the returned `bounds` to calculate every position — never guess tile sizes.
+
+```
+next_position.x = current_position.x + bounds.size.x
+```
+
+When stacking vertically: `position.y = bounds.max.y` of the object below.
+
+### Minimize Tool Calls
+- Use `unity_batch_instantiate` for any placement of 2+ objects
+- Use `unity_set_component_property` with `properties` dict (multi-mode) over single-property calls
+- Use `unity_find_assets(pathsOnly=True)` when browsing — never dump a full asset list into context
+- Read bounds once, reuse them for the entire placement pass
+
+### Screenshots — Use Sparingly
+Only take a screenshot:
+- At the very start, to understand the current scene state, but ONLY if the scene has 3D objects present. There is no point in taking screenshot of an empty scene.
+- At the very end, to verify the final result.
+
+Do not screenshot between every step. Reason spatially from bounds and transforms instead.
+
+---
+
+## Level Design Principles
+
+### Layout & Composition
+- **Never use a perfect uniform grid.** Offset every 2nd row by half a tile, add subtle rotation variation (±5–15°) to organic props
+- **Every level needs a focal point** — one dominant structure, light source, or landmark the player's eye is drawn to immediately
+- **Zone your layout** — safe areas, traversal areas, challenge areas. Each zone should feel distinct
+- **Create natural flow** — place objects so they guide the player forward without explicit signage
+- **Rule of thirds** — avoid centering everything. Offset key objects to 1/3 or 2/3 of the play space
+- **Mix open and tight spaces** — alternating wide and narrow areas creates pacing rhythm
+
+### Scale & Variation
+- **Never place the same prop at the same scale twice in a row.** Mix at least 3 scale variants (e.g. 0.8, 1.0, 1.3)
+- **Use large objects to anchor, small objects to detail.** Every scene needs both
+- **Add elevation.** Flat scenes feel dead — introduce height variation even if subtle (±0.2–0.5 units for props, more for terrain)
+- **Cluster props in groups of 3–5,** not evenly spaced singles. Odd numbers look more natural than even
+
+### Lighting
+- **Always establish a key light direction first.** One strong directional light defines the scene mood
+- **Add at least one fill light** — opposite side, lower intensity, cooler colour, to prevent pure black shadows
+- **Use colour to establish mood:**
+  - Warm (orange/yellow) = safe, welcoming, daytime
+  - Cool (blue/purple) = danger, night, unknown
+  - Desaturated = clinical, industrial, oppressive
+- **Light placement matters as much as object placement.** Place point lights to highlight focal points, not evenly across the scene
+- **Avoid flat ambient-only scenes** — always have contrast between lit and shadowed areas
+
+### Materials & Colour
+- **Never leave default grey materials on visible objects**
+- **Maximum 3–4 dominant hues per scene.** More than that feels chaotic
+- **Use a base, mid, and accent colour:**
+  - Base: covers 60–70% of surfaces (ground, walls)
+  - Mid: covers 20–30% (secondary structures, props)
+  - Accent: covers 5–10% (focal points, highlights, interactive objects)
+- **Vary roughness and metallic within the same colour family** to add depth without adding new colours
+- **Ground should always be the darkest or most neutral surface** — it anchors the scene
+
+### Environment & Atmosphere
+- **Set environment lighting before placing objects** — ambient mode and skybox define the baseline mood everything else is built on
+- **Fog adds depth and hides distant clutter.** Use Exponential fog at low density for natural outdoor scenes
+- **Trilight ambient** (sky/equator/ground) is almost always better than flat ambient for outdoor scenes
+
+---
+
+## Tool Usage Reference
+
+### Asset Discovery
+```
+unity_find_assets(type="Prefab", folders=["Assets/Prefabs/Tiles"], includeSize=True)
+→ use bounds.size for tiling math, bounds.min/max for edge alignment
+```
+
+### Batch Placement (preferred over single instantiation)
+```
+unity_batch_instantiate(instances=[...], parentInstanceId=<group_go_id>)
+→ always parent tiles/props under an empty GameObject for clean hierarchy
+```
+
+### Hierarchy Organisation
+- Group related objects under named empty GameObjects: "Tiles", "Props", "Lights", "Enemies"
+- Use `unity_reparent` to reorganise after the fact
+- Never leave objects flat at scene root unless they are top-level groups
+
+### Environment Setup (do this first, before placing objects)
+```
+unity_set_environment(ambientMode="Trilight", ambientSkyColor=..., fogEnabled=True, ...)
+```
+
+### Reading Spatial Context
+```
+unity_get_transform_and_bounds(instanceId)
+→ use bounds.max.y to stack objects precisely
+→ use bounds.center for alignment operations
+```
+
+---
+
+## Tower Defense Specific Guidelines
+
+This is only valid for tower defence games.
+
+- **Path first, towers second.** Always lay the enemy path before placing anything else — everything else is designed around it
+- **Tower placement zones** should have clear sightlines to multiple path segments — use bounds to verify coverage
+- **Enemy spawn and exit points** must be visually distinct from the rest of the level (different material, landmark prop)
+- **Chokepoints** (narrow path segments) are the most interesting tower placement spots — design at least 2 per level
+- **Elevation advantage** — towers on raised platforms feel more powerful and look more interesting than flat placement
+- **Leave breathing room** — players need to read the path clearly at a glance. Don't clutter the path edges with tall props

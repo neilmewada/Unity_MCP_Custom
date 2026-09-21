@@ -11,6 +11,16 @@ levels faster and with less human effort than the agent without it, and than a p
 | **A2** — agent, full workflow | `unity-level-planning` + `unity-level-execution`, `unity_validate_path`, self-correction. |
 | **M** — manual | One person builds the level by hand in the Unity editor, timed. |
 
+**A0 setup.** The "before" is the project as it was at commit `30ecdae`, before the validator
+and skills existed. Its CLAUDE.md is frozen at `docs/eval/CLAUDE.baseline.md`. For an A0 run,
+both of these must be true, or the run is contaminated:
+
+1. `CLAUDE.md` is replaced by `docs/eval/CLAUDE.baseline.md`
+2. `.claude/skills/` is absent (skills auto-trigger regardless of CLAUDE.md)
+
+The bridge and MCP tools are unchanged — A0 simply isn't told the validator exists. Restore
+both before any A2 run.
+
 ## Tasks
 
 Three briefs, same input for every condition. A brief is what a designer would hand over: size,
