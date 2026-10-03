@@ -70,6 +70,21 @@ edges **at rotation Y=0** as a trailing suffix on the filename, e.g. `tile-corne
   when the tile isn't part of the path. The "±5–15° organic variation" and "mix scale variants"
   guidance under Scale & Variation below applies only to small standalone decorative props that
   are *not* full grid tiles — not to anything in this list.
+- **Elevation tiles carry a `ramp<dirs>` token** naming the direction(s) their surface
+  descends toward at rotation 0, placed *before* the terminal token so the path parser never
+  mistakes it for a path edge: `tile-slope-rampN-nopath` (low edge N, high edge S),
+  `tile-corner-outer-rampN_E-nopath` (convex corner, the NE piece of a plateau at rot 0: ramps
+  N and E, high point SW), `tile-corner-inner-rampN_E-nopath` (concave corner — **assumed by
+  symmetry with the outer corner, not yet verified**; confirm in an L-shaped plateau before
+  relying on it), `tile-straight-slope-rampN-N_S` (path open N and S, descends toward N).
+  Rotate the letters with the same clockwise N→E→S→W cycle as path edges. Placement rule for a
+  raised plateau: every ramp edge must face away from the plateau interior, so a 6x4 plateau
+  uses slopes at 0 (north face), 90 (east), 180 (south), 270 (west) and outer corners at
+  NE 0, SE 90, SW 180, NW 270. Plateau top = two stacked `tile.fbx` (second at y=0.2) for a
+  surface at y=0.4. Unlike path suffixes, the validator checks ramp tokens against the actual
+  mesh (see Path Validation), so a wrong rotation here *is* caught. Do not read a corner's
+  orientation from screenshots of a lone tile — both previous attempts were 90° off; place it
+  in a real plateau or trust the validator.
 - **Buildable/empty ground filler should use `tile.fbx`, not `tile-dirt`.** `tile.fbx`'s top
   surface sits at the same height as path tiles (y=0.2); `tile-dirt` sits lower (y=0.1) and
   creates a visible sunken seam against the path. Reserve `tile-dirt` (and `tile-hill`/
@@ -92,6 +107,18 @@ unity_validate_path(groupInstanceId=<path_group_id>, exitNamePattern="end-round"
   the checked group, not just ones with a recognized path suffix — so pointing it at a
   ground/prop group is a legitimate way to catch stray rotation/scale mistakes there too, though
   it won't check their adjacency (no edges declared).
+- **Elevation tiles (`ramp<dirs>` token) are checked against their mesh**, not just their name.
+  Two checks: (1) each declared ramp edge must really be a low side of the mesh — this catches a
+  *mislabelled asset* (a wrong suffix), and because the mesh rotates with the tile it passes at
+  any rotation of a correctly named one; (2) the visible surface must be continuous across every
+  seam with a touching tile — this is what catches a *wrong rotation* ("height seam mismatch",
+  reported from both sides with the heights). After placing a plateau, run `unity_validate_path`
+  on it and confirm `passed: true`. Edges
+  that touch nothing in the checked set are reported as warnings — validate the plateau
+  together with its surrounding ground (one parent group, or `instanceIds`) to cover every seam.
+- Kit prefabs with internally rotated/scaled sub-meshes (e.g. `tower-round-crystals`) trip the
+  rotation/scale sweep when a group containing them is validated; check the placed root's own
+  transform before treating that as a placement error.
 
 ---
 

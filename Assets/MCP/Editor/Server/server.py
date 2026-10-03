@@ -899,6 +899,15 @@ def unity_validate_path(args: ValidatePathArgs) -> Dict[str, Any]:
       since a misrotated prop/ground tile is a real placement bug too.
     - A tile whose scale isn't 1:1:1 is flagged directly — grid tiles must not be scaled,
       since the connectivity math assumes a 1x1 footprint. Also applies to every tile.
+    - Elevation tiles (name carries a "ramp<dirs>" token, e.g. 'tile-slope-rampN-nopath',
+      'tile-corner-outer-rampN_E-nopath', 'tile-straight-slope-rampN-N_S') are checked
+      against their actual mesh: every declared ramp edge, rotated into world space, must be
+      lower than the tile centre (catches a mislabelled asset — a correctly named one passes at
+      any rotation since the mesh rotates with it), and the visible surface must be continuous
+      across every edge that touches another tile in the checked set (catches a wrong rotation:
+      a corner or slope that doesn't meet its neighbours, reported from both sides). An edge nothing touches
+      is reported as a warning, not a failure — validate a plateau together with its
+      surrounding ground/top tiles to cover every seam.
 
     Tiles whose prefab name has no recognized suffix (not a path tile) are simply treated as
     having no edges to check — not a failure, not a warning, since most of a level's tiles

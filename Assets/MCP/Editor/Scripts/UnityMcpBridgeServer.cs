@@ -1917,6 +1917,7 @@ public class UnityMcpBridgeServer
                             instanceId = go.GetInstanceID(),
                             prefabName = prefabName,
                             bounds     = bounds.Value,
+                            go         = go,
                             isSpawn = prefabName.IndexOf(spawnPattern, StringComparison.OrdinalIgnoreCase) >= 0
                                       && prefabName.IndexOf(exitPattern, StringComparison.OrdinalIgnoreCase) < 0,
                             isExit  = prefabName.IndexOf(exitPattern, StringComparison.OrdinalIgnoreCase) >= 0
@@ -1944,6 +1945,15 @@ public class UnityMcpBridgeServer
                         else
                         {
                             tile.worldOpenEdges = RotateEdges(localEdges, go.transform.eulerAngles.y);
+                        }
+
+                        // Elevation tiles declare the direction(s) their surface descends toward at rotY 0
+                        // via a "ramp<dirs>" token (independent of the trailing path suffix / nopath).
+                        if (TryParseRampEdges(prefabName, out var localRamp))
+                        {
+                            tile.rampEdgesWorld = IsAxisAligned(go.transform.eulerAngles.y)
+                                ? RotateEdges(localRamp, go.transform.eulerAngles.y)
+                                : new HashSet<Direction>();
                         }
 
                         tiles.Add(tile);
@@ -2003,6 +2013,104 @@ public class UnityMcpBridgeServer
                             }
 
                             adjacency[tile.instanceId][edge] = neighbor.instanceId;
+                        }
+                    }
+
+                    // ── Elevation checks: tiles whose name carries a "ramp<dirs>" token ──────────
+                    // Both checks read heights from the tile's actual mesh, so they test the
+                    // name AND the rotation against geometry rather than against each other.
+                    const float sampleInset   = 0.05f; // how far inside a tile edge to sample
+                    const float seamTolerance = 0.06f; // max visible height step across a seam
+                    const float rampDrop      = 0.05f; // a ramp edge must sit at least this far below the tile centre
+                    foreach (var tile in tiles)
+                    {
+                        if (tile.rampEdgesWorld == null) continue;
+
+                        float? centre = SurfaceHeightAt(tile.go, tile.bounds.center.x, tile.bounds.center.z);
+                        if (!centre.HasValue)
+                        {
+                            warnings.Add(new JObject
+                            {
+                                ["tileInstanceId"] = tile.instanceId,
+                                ["prefabName"]     = tile.prefabName,
+                                ["reason"]         = "ramp tile has no readable mesh surface - elevation checks skipped"
+                            });
+                            continue;
+                        }
+
+                        // (a) every declared ramp edge must really be a low side of this mesh at its current rotation
+                        foreach (var edge in tile.rampEdgesWorld)
+                        {
+                            var pt = EdgeSample(tile.bounds, edge, 0.5f, sampleInset);
+                            float? h = SurfaceHeightAt(tile.go, pt.x, pt.y);
+                            if (h.HasValue && h.Value > centre.Value - rampDrop)
+                            {
+                                failures.Add(new JObject
+                                {
+                                    ["tileInstanceId"] = tile.instanceId,
+                                    ["prefabName"]     = tile.prefabName,
+                                    ["position"]       = new JObject { ["x"] = tile.bounds.center.x, ["y"] = tile.bounds.center.y, ["z"] = tile.bounds.center.z },
+                                    ["direction"]      = edge.ToString(),
+                                    ["reason"]         = $"ramp edge {edge} is not lower than the tile centre (edge {h.Value:F2} vs centre {centre.Value:F2}) - the ramp suffix does not match the mesh at this rotation"
+                                });
+                            }
+                        }
+
+                        // (b) the visible surface must be continuous across every edge that touches another tile
+                        foreach (var edge in DirOrder)
+                        {
+                            var touching = new List<PathTileInfo>();
+                            foreach (var other in tiles)
+                            {
+                                if (other.instanceId == tile.instanceId) continue;
+                                if (IsTouching(tile.bounds, other.bounds, edge, tolerance)) touching.Add(other);
+                            }
+                            if (touching.Count == 0)
+                            {
+                                warnings.Add(new JObject
+                                {
+                                    ["tileInstanceId"] = tile.instanceId,
+                                    ["prefabName"]     = tile.prefabName,
+                                    ["direction"]      = edge.ToString(),
+                                    ["reason"]         = "nothing in the checked set touches this edge - seam not checked (include the surrounding ground/top tiles to cover it)"
+                                });
+                                continue;
+                            }
+
+                            float worst = 0f, worstMine = 0f, worstTheirs = 0f; Vector2 worstAt = Vector2.zero; bool sampled = false;
+                            foreach (var t in new[] { 0.25f, 0.5f, 0.75f })
+                            {
+                                var mine   = EdgeSample(tile.bounds, edge, t,  sampleInset);
+                                var theirs = EdgeSample(tile.bounds, edge, t, -sampleInset);
+                                float? hMine = SurfaceHeightAt(tile.go, mine.x, mine.y);
+                                if (!hMine.HasValue) continue;
+
+                                // Stacked tiles (e.g. a raised plateau top) all touch this edge; the visible
+                                // surface across the seam is the highest one.
+                                float? hTheirs = null;
+                                foreach (var other in touching)
+                                {
+                                    float? ho = SurfaceHeightAt(other.go, theirs.x, theirs.y);
+                                    if (ho.HasValue && (!hTheirs.HasValue || ho.Value > hTheirs.Value)) hTheirs = ho;
+                                }
+                                if (!hTheirs.HasValue) continue;
+
+                                sampled = true;
+                                float d = Mathf.Abs(hMine.Value - hTheirs.Value);
+                                if (d > worst) { worst = d; worstMine = hMine.Value; worstTheirs = hTheirs.Value; worstAt = mine; }
+                            }
+
+                            if (sampled && worst > seamTolerance)
+                            {
+                                failures.Add(new JObject
+                                {
+                                    ["tileInstanceId"] = tile.instanceId,
+                                    ["prefabName"]     = tile.prefabName,
+                                    ["position"]       = new JObject { ["x"] = tile.bounds.center.x, ["y"] = tile.bounds.center.y, ["z"] = tile.bounds.center.z },
+                                    ["direction"]      = edge.ToString(),
+                                    ["reason"]         = $"height seam mismatch on edge {edge}: this tile is at {worstMine:F2}, neighbour surface is at {worstTheirs:F2} (step {worst:F2}) near ({worstAt.x:F2}, {worstAt.y:F2}) - a ramp or corner is probably rotated wrong"
+                                });
+                            }
                         }
                     }
 
@@ -2377,6 +2485,10 @@ public class UnityMcpBridgeServer
         public HashSet<Direction> worldOpenEdges;
         public bool isSpawn;
         public bool isExit;
+        public GameObject go;
+        // Elevation tiles only: world-space edges the surface descends toward, from a
+        // "ramp<N|E|S|W[_..]>" token in the prefab name (e.g. tile-slope-rampN-nopath). Null otherwise.
+        public HashSet<Direction> rampEdgesWorld;
     }
 
     // Extracts open edges from a trailing suffix like "-S_E" or "_S" (letters possibly
@@ -2403,6 +2515,80 @@ public class UnityMcpBridgeServer
             if (Enum.TryParse<Direction>(letter, out var d)) edges.Add(d);
         }
         return edges.Count > 0;
+    }
+
+    // Extracts the direction(s) an elevation tile's surface descends toward at rotY 0 from a
+    // "ramp<dirs>" token anywhere in the name, e.g. "tile-slope-rampN-nopath" -> {N},
+    // "tile-corner-outer-rampN_E-nopath" -> {N,E}, "tile-straight-slope-rampN-N_S" -> {N}.
+    // The token is deliberately glued ("rampN", not "ramp-N") so it can never be mistaken for
+    // the trailing path-edge suffix. Returns false when the name carries no ramp token.
+    static bool TryParseRampEdges(string prefabName, out HashSet<Direction> edges)
+    {
+        edges = new HashSet<Direction>();
+        if (string.IsNullOrEmpty(prefabName)) return false;
+
+        var match = System.Text.RegularExpressions.Regex.Match(prefabName, @"ramp([NESW](?:_[NESW])*)(?=$|[-_])");
+        if (!match.Success) return false;
+
+        foreach (var letter in match.Groups[1].Value.Split('_'))
+        {
+            if (Enum.TryParse<Direction>(letter, out var d)) edges.Add(d);
+        }
+        return edges.Count > 0;
+    }
+
+    // A sample point (x, z) along one edge of a tile: t in 0..1 runs along the edge; inset > 0
+    // steps inside the tile, inset < 0 steps just across the seam into the neighbour.
+    static Vector2 EdgeSample(Bounds b, Direction edge, float t, float inset)
+    {
+        switch (edge)
+        {
+            case Direction.N: return new Vector2(Mathf.Lerp(b.min.x, b.max.x, t), b.max.z - inset);
+            case Direction.S: return new Vector2(Mathf.Lerp(b.min.x, b.max.x, t), b.min.z + inset);
+            case Direction.E: return new Vector2(b.max.x - inset, Mathf.Lerp(b.min.z, b.max.z, t));
+            case Direction.W: return new Vector2(b.min.x + inset, Mathf.Lerp(b.min.z, b.max.z, t));
+        }
+        return new Vector2(b.center.x, b.center.z);
+    }
+
+    // Height of the object's own visible surface at world (x, z): the highest triangle of its
+    // meshes that covers the point, walked in world space. No colliders needed. Null if none covers it.
+    static float? SurfaceHeightAt(GameObject go, float x, float z)
+    {
+        float? best = null;
+        foreach (var mf in go.GetComponentsInChildren<MeshFilter>(true))
+        {
+            var mesh = mf.sharedMesh;
+            if (mesh == null) continue;
+            var verts = mesh.vertices;
+            var tris  = mesh.triangles;
+            var m     = mf.transform.localToWorldMatrix;
+            var world = new Vector3[verts.Length];
+            for (int i = 0; i < verts.Length; i++) world[i] = m.MultiplyPoint3x4(verts[i]);
+            for (int t = 0; t + 2 < tris.Length; t += 3)
+            {
+                if (TriangleHeightAt(world[tris[t]], world[tris[t + 1]], world[tris[t + 2]], x, z, out float y))
+                {
+                    if (!best.HasValue || y > best.Value) best = y;
+                }
+            }
+        }
+        return best;
+    }
+
+    // Barycentric test in the XZ plane; vertical/degenerate triangles are skipped.
+    static bool TriangleHeightAt(Vector3 a, Vector3 b, Vector3 c, float x, float z, out float y)
+    {
+        y = 0f;
+        float d = (b.z - c.z) * (a.x - c.x) + (c.x - b.x) * (a.z - c.z);
+        if (Mathf.Abs(d) < 1e-6f) return false;
+        float l1 = ((b.z - c.z) * (x - c.x) + (c.x - b.x) * (z - c.z)) / d;
+        float l2 = ((c.z - a.z) * (x - c.x) + (a.x - c.x) * (z - c.z)) / d;
+        float l3 = 1f - l1 - l2;
+        const float eps = -1e-4f;
+        if (l1 < eps || l2 < eps || l3 < eps) return false;
+        y = l1 * a.y + l2 * b.y + l3 * c.y;
+        return true;
     }
 
     static HashSet<Direction> RotateEdges(HashSet<Direction> localEdges, float yRotation)
