@@ -35,6 +35,7 @@ One bullet per fact: what is true at rotY 0, how it was verified, when. "Assumed
 ## Elevation
 - `tile-slope-rampN-nopath`: high wall (y=0.4) on S, descends to 0.2 at N. Bounds y 0..0.4 — verified 2026-10-02, eye-check
 - Plateau top = two stacked `tile.fbx` (second at y=0.2) for a surface at y=0.4 — verified 2026-10-02
+- Plateau slopes: every ramp edge faces away from the interior, so `tile-slope-rampN-nopath` goes at rotY 0 on the north face, 90 east, 180 south, 270 west — verified 2026-10-02, validator on a 6×4 plateau
 - `tile-corner-outer-rampN_E-nopath`: convex NE corner piece at rotY 0 — ramps toward N and E, high point SW. Plateau rotations NE 0 / SE 90 / SW 180 / NW 270 — verified 2026-10-02, user-confirmed in a real plateau
 - `tile-corner-inner-rampN_E-nopath`: concave corner — **assumed** same frame as the outer corner; two screenshot readings disagreed. Verify in an L-shaped plateau before relying on it
 - `tile-straight-slope-rampN-N_S`: path open N and S, descends toward N — verified 2026-10-02, user-confirmed
