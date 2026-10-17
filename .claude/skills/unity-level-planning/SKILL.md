@@ -20,12 +20,18 @@ placeholders.
 
 ## The Process
 
-1. **Explore context first.** `unity_find_assets` (what's available, with `includeSize=True` for
-   anything you'll place — scoped to the asset folder the task calls for, not the whole
-   project), `unity_list_gameobjects` / `unity_hierarchy_tree` (what already exists). Never
-   propose a design blind to what's actually in the project. While exploring, note whether the
-   kit offers visual variants (e.g. multiple themes of the same tiles) — if it does, that's a
-   question for step 2, not a choice you make silently.
+1. **Explore context first — memory, then the project.** Read `docs/memory/tools.md`, and the
+   kit file for the asset folder the task names: `docs/memory/kits/<folder with "/" replaced by
+   "__">.md` (e.g. `Assets/Demo/Models` → `Assets__Demo__Models.md`). If no kit file exists,
+   say so and continue — the build will create one. Memory holds verified facts about the kit
+   (orientations, pivots, heights, naming quirks); a bullet marked *assumed* is a hypothesis,
+   not a fact. Before relying on any fact, confirm the asset it names still resolves in
+   `unity_find_assets` — a stale fact is flagged, not used. Then `unity_find_assets` (what's
+   available, with `includeSize=True` for anything you'll place — scoped to that folder, not
+   the whole project), `unity_list_gameobjects` / `unity_hierarchy_tree` (what already
+   exists). Never propose a design blind to what's actually in the project. While exploring,
+   note whether the kit offers visual variants (e.g. multiple themes of the same tiles) — if it
+   does, that's a question for step 2, not a choice you make silently.
 2. **Clarify intent — as a level designer would, before touching a layout.** This is a separate
    step from proposing layouts, not the same question. The list below is a *lens for deciding
    what's genuinely open*, not a checklist to walk through — most requests leave only a few of
@@ -65,7 +71,9 @@ placeholders.
 5. **Write and save the concrete build spec** for the approved approach to
    `docs/level-plans/YYYY-MM-DD-<name>.md` — exact positions, rotations, and asset paths,
    computed mathematically from the bounds gathered in step 1 — never guessed. See No
-   Placeholders below. **Do not `git add`, commit, or push this file** — saving it to disk is as
+   Placeholders below. Include a short "Conventions" section listing the memory facts the spec
+   relies on (so the executor and reviewer check against the same facts), and refer to any
+   existing scene object by name, never by instanceId — IDs don't survive a domain reload. **Do not `git add`, commit, or push this file** — saving it to disk is as
    far as this skill goes; committing is a separate, explicit decision for your human partner to
    make.
 6. **Dispatch a fresh subagent to review the saved file**, not a self-review. Use the fixed

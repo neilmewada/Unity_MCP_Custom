@@ -53,6 +53,18 @@ scene, and add one line under a `## Deviations` heading at the bottom, e.g.
 `cell (5,2): rotY 180 → 90 — validator: E edge dangling`. The spec must describe what was
 actually built. Do not `git add`, commit, or push — saving to disk is as far as this goes.
 
+## Memory — write what the kit taught you
+
+After the Deviations are recorded, go through them once more and ask of each: *is this a fact
+about the kit, or about this level?* "cell (5,2) rotY → 90" is about the level — it stays in the
+spec. "`tile-corner-square-N_W` actually opens N and W" is about the kit — it goes in
+`docs/memory/kits/<asset folder with "/" → "__">.md` (create the file if it doesn't exist).
+One bullet per fact, stating what is true at rotY 0, how it was verified (validator,
+eye-check, user-confirmed) and today's date. Update the existing bullet if one covers the same
+fact; delete one the run contradicted; flip an *assumed* bullet to verified if the run proved
+it. Anything a tool did that surprised you goes in `docs/memory/tools.md` the same way. Never
+write instance IDs, layouts, or unverified guesses — a wrong memory is worse than none.
+
 ## Stop, don't improvise
 
 Stop and report — never substitute or guess — when:
@@ -71,6 +83,8 @@ Stop and report — never substitute or guess — when:
 | Using an instanceId from the spec file | Session-scoped; stale after any domain reload. Resolve by name at execution time. |
 | Guessing a rotation fix instead of computing it | Rotate in 90° steps until the edges match the neighbours. There's exactly one answer. |
 | Fixing the tile in the scene but not in the spec | Spec and scene now disagree, and the correction is lost for the next build. |
+| Writing a level fact into memory ("cell (5,2) → 90") | Memory is for the kit. A cell fix is worthless on the next level and clutters the file. |
+| Writing an unverified guess into memory | The next planner will trust it. Mark it *assumed* or don't write it. |
 | "This tile is wrong, I'll redesign this corner" | That's planning. Stop and go back — this skill never changes the layout. |
 | Keeping going after a batch error, with a substitute asset | Silent drift from the spec. Report the rows and stop. |
 
