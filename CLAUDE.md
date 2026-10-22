@@ -1,7 +1,7 @@
-# Unity MCP — Claude Level Design Guide
+# Unity MCP — Level Design Guide
 
 ## Project Overview
-This is a Unity project with an MCP server bridge. Claude has direct access to the Unity Editor via MCP tools to assist with level design, scene setup, and GameObject management.
+This is a Unity project with an MCP server bridge. Agents (Claude, etc.) has direct access to the Unity Editor via MCP tools to assist with level design, scene setup, and GameObject management.
 
 ## Memory
 Facts about specific asset kits (orientations, pivots, heights, naming conventions and quirks)
