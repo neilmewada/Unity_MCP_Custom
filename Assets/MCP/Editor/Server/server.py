@@ -462,23 +462,6 @@ class ScreenshotArgs(BaseModel):
     height: int = Field(1080, ge=64, le=2160)
 
 
-class ValidatePathArgs(BaseModel):
-    groupInstanceId: Optional[int] = Field(None, description=(
-        "InstanceId of a parent GameObject — all descendants with geometry are checked. "
-        "Provide this or instanceIds, not both."
-    ))
-    instanceIds: Optional[List[int]] = Field(None, description=(
-        "Explicit list of tile instanceIds to check, if not using groupInstanceId."
-    ))
-    tolerance: float = Field(0.2, description="World-unit tolerance for deciding whether two tiles' bounds are touching.")
-    spawnNamePattern: str = Field("spawn", description=(
-        "Case-insensitive substring identifying spawn (path entry) tiles by prefab name. "
-        "A tile matching this AND not matching exitNamePattern is treated as a spawn."
-    ))
-    exitNamePattern: str = Field("spawn-end", description=(
-        "Case-insensitive substring identifying exit (path end) tiles by prefab name."
-    ))
-
 @mcp.tool()
 def unity_list_gameobjects(args: ListGameObjectsArgs) -> Dict[str, Any]:
     """
@@ -880,49 +863,6 @@ def unity_instantiate_prefab(args: InstantiatePrefabArgs) -> Dict[str, Any]:
     """
     return unity.post("/instantiate_prefab", json_body=args.model_dump(exclude_none=True))
 
-@mcp.tool()
-def unity_validate_path(args: ValidatePathArgs) -> Dict[str, Any]:
-    """
-    Check whether a set of placed tiles forms a correctly connected path, using each
-    tile's prefab name (open-edge suffix, e.g. 'tile-corner-large-S_E', '_nopath') and
-    its actual world rotation and bounds — no screenshot needed.
-
-    Checks performed:
-    - Each tile's local open edges are rotated into world space from its real Y rotation.
-    - Every open edge must touch a neighbor tile (found via real bounds, not a fixed grid
-      size) whose matching opposite edge is also open.
-    - Ambiguous touches (more than one candidate neighbor) are flagged, not silently resolved.
-    - Every spawn tile must reach at least one exit tile via the confirmed connections;
-      every exit tile must be reachable from at least one spawn (no orphaned exits).
-    - A tile rotated off a 90-degree step is flagged directly rather than silently rounded —
-      this applies to every tile with geometry, not just ones with a recognized path suffix,
-      since a misrotated prop/ground tile is a real placement bug too.
-    - A tile whose scale isn't 1:1:1 is flagged directly — grid tiles must not be scaled,
-      since the connectivity math assumes a 1x1 footprint. Also applies to every tile.
-    - Elevation tiles (name carries a "ramp<dirs>" token, e.g. 'tile-slope-rampN-nopath',
-      'tile-corner-outer-rampN_E-nopath', 'tile-straight-slope-rampN-N_S') are checked
-      against their actual mesh: every declared ramp edge, rotated into world space, must be
-      lower than the tile centre (catches a mislabelled asset — a correctly named one passes at
-      any rotation since the mesh rotates with it), and the visible surface must be continuous
-      across every edge that touches another tile in the checked set (catches a wrong rotation:
-      a corner or slope that doesn't meet its neighbours, reported from both sides). An edge nothing touches
-      is reported as a warning, not a failure — validate a plateau together with its
-      surrounding ground/top tiles to cover every seam.
-
-    Tiles whose prefab name has no recognized suffix (not a path tile) are simply treated as
-    having no edges to check — not a failure, not a warning, since most of a level's tiles
-    (ground, props, towers) are never meant to carry a direction suffix in the first place.
-
-    Objects with no prefab connection at all (raw primitives, empty organizational GameObjects —
-    e.g. a background plane made via unity_create_gameobject) are skipped entirely, checks and
-    all. Everything this tool is meant to police is created via unity_instantiate_prefab /
-    unity_batch_instantiate, which always preserves a real prefab link; a missing link is a
-    reliable, structural signal that an object was never meant to be a grid tile, with no name
-    matching involved.
-
-    Returns: { passed, failures: [{tileInstanceId, prefabName?, position?, direction?, reason, ...}], warnings: [...] }
-    """
-    return unity.post("/validate_path", json_body=args.model_dump(exclude_none=True))
 
 if __name__ == "__main__":
     # Minimal: expose MCP over streamable HTTP (good for Inspector and most clients).
