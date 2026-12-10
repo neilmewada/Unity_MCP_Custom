@@ -1,0 +1,18 @@
+Run,Cond,Task,Rep,Scene,Start,End,Min,GateWait,ValidatorPass,EyeCheckPass,Interventions,PathCorrections,FirstPassValid,Transcript,Screenshot,Notes
+1,C,L1,1,C-L1,,,,n/a,,,n/a,n/a,n/a,n/a,,
+2,C,L2,1,C-L2,,,,n/a,,,n/a,n/a,n/a,n/a,,
+3,C,L3,1,C-L3,,,,n/a,,,n/a,n/a,n/a,n/a,,
+4,B,L1,1,B-L1-1,,,,,,,,,,,,
+5,B,L1,2,B-L1-2,,,,,,,,,,,,
+6,B,L2,1,B-L2-1,,,,,,,,,,,,
+7,B,L2,2,B-L2-2,,,,,,,,,,,,
+8,B,L3,1,B-L3-1,,,,,,,,,,,,
+9,B,L3,2,B-L3-2,,,,,,,,,,,,
+10,B-mem1,L2,1,B-L2-mem-empty,,,,,,,,,,,,memory hidden
+11,B-mem2,L2,1,B-L2-mem-full,,,,,,,,,,,,memory restored
+12,A,L1,1,A-L1-1,,,,n/a,,,,n/a,n/a,,,
+13,A,L1,2,A-L1-2,,,,n/a,,,,n/a,n/a,,,
+14,A,L2,1,A-L2-1,,,,n/a,,,,n/a,n/a,,,
+15,A,L2,2,A-L2-2,,,,n/a,,,,n/a,n/a,,,
+16,A,L3,1,A-L3-1,,,,n/a,,,,n/a,n/a,,,
+17,A,L3,2,A-L3-2,,,,n/a,,,,n/a,n/a,,,
